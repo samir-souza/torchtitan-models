@@ -32,7 +32,7 @@ single submodules without torch or torchtitan.
 2. **Parity vs the original implementation** (`-m slow`, CPU fp32): data pipeline (tokens, pixels,
    normalization, augmentation), outputs and gradients of the training forward, sampled actions. If the original
    needs other library versions, run it in its own venv (`tests/reference/setup_reference_env.sh`) and compare
-   through saved fixtures, as π0.5 does.
+   through saved fixtures, as GR00T N1.6 and π0.5 do.
 3. **Per-block battery** (`tests/block_battery.py`): every block imported from both implementations on captured
    real inputs, plus CPU vs Neuron eager vs Neuron compiled, fp32 and bf16.
 4. **Integration tests** (`tests/integration_tests.py`): torchrun jobs on Trainium: eager, FSDP, compile regions,
