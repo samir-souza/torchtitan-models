@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torchtitan-models"
+version = "0.1.0"
+description = "Native torchtitan ports of robot foundation models (GR00T N1.7, π0.5) with shared datasets, tooling and LIBERO evaluation, validated on AWS Trainium2"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.14"
+# Exact environment: requirements.txt (pip freeze; torch-neuronx / neuronx-cc from the AWS Neuron index).
+
+[tool.setuptools.packages.find]
+include = ["torchtitan_models*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.md", "*.txt", "*.sh", "*.json", "*.yaml", "*.png"]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: CPU tests against reference implementations (need assets/)",
+    "neuron: tests that need a Trainium device",
+]

@@ -1,0 +1,14 @@
+# local environments, data and run outputs (see README: Setup)
+/venv/
+/sim/
+/assets/
+/outputs/
+/exports/
+/.neuron_cache/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+# Neuron compiler / profiler artifacts
+*.neff
+*.ntff
