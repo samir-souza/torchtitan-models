@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "torchtitan-models"
 version = "0.1.0"
-description = "Native torchtitan ports of robot foundation models (GR00T N1.7, π0.5) with shared datasets, tooling and LIBERO evaluation, validated on AWS Trainium2"
+description = "Native torchtitan ports of robot foundation models (GR00T N1.7, π0.5) and vision-language models (SmolVLM2) with shared datasets, tooling and evaluation, validated on AWS Trainium2"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
