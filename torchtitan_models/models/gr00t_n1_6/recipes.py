@@ -12,6 +12,9 @@ N1.6 defaults, plus:
   GR00T_COMPILE_MODE  auto | none | blocks | head_blocks              [auto = head_blocks]
   GR00T_SEQ_MULTIPLE  prompt length rounded up to this multiple       [8]
   GR00T_TRACKIO_PROJECT                                               [gr00t-n1.6]
+  GR00T_KEEP_CKPTS    intermediate checkpoints kept on disk (0 = all)  [10]
+  GR00T_SAMPLER       uniform | gr00t_shards (Isaac-GR00T's sharded batch order, datasets/lerobot/gr00t_shards.py)  [uniform]
+  GR00T_HF_WEIGHT_DECAY  1 = no weight decay on biases / norms, as the HF Trainer  [0]
 """
 
 from __future__ import annotations
@@ -79,6 +82,15 @@ def libero_recipe(flavor: str = "gr00t-n1.6-3b", *, pretrained: bool = True, lay
     warmup = env("GR00T_WARMUP", max(1, int(0.05 * lr_total)))
     save_every = env("GR00T_SAVE_EVERY", 0)
     seq_len = prompt_seq_len(p["data"], p["tokenizer"])
+    sampler = env("GR00T_SAMPLER", "uniform")
+    if sampler == "gr00t_shards" and global_bs != bs * world_size():
+        raise ValueError("gr00t_shards lays out one global batch per step: needs no gradient accumulation")
+    wd = 1e-5
+    adamw = dict(lr=env("GR00T_LR", 1e-4), betas=(0.9, 0.999), eps=1e-8, fused=env("GR00T_FUSED_ADAMW", False),
+                 foreach=env("GR00T_FOREACH", True) and not env("GR00T_FUSED_ADAMW", False))
+    optimizers = [AdamW.Config(pattern=r".*", weight_decay=wd, **adamw)]
+    if env("GR00T_HF_WEIGHT_DECAY", False):  # HF Trainer: no decay on LayerNorm modules / *bias* / *layernorm* / *rmsnorm*
+        optimizers.insert(0, AdamW.Config(pattern=r"(\.bias$|layernorm|rmsnorm|vlln\.)", weight_decay=0.0, **adamw))
     parallelism = ParallelismConfig(data_parallel_replicate_degree=env("GR00T_DP_REPLICATE", 1),
                                     data_parallel_shard_degree=-1,
                                     fsdp_reshard_after_forward=env("GR00T_FSDP_RESHARD", "never"))
@@ -97,6 +109,7 @@ def libero_recipe(flavor: str = "gr00t-n1.6-3b", *, pretrained: bool = True, lay
             folder="checkpoint",
             interval=save_every if save_every > 0 else steps + 1,
             load_only=save_every <= 0,
+            keep_latest_k=env("GR00T_KEEP_CKPTS", 10),  # intermediate DCP checkpoints are ~21 GB each
             initial_load_path=p["ckpt"] if pretrained else None,
             initial_load_in_hf=pretrained,
             initial_load_model_only=True,
@@ -124,7 +137,9 @@ def libero_recipe(flavor: str = "gr00t-n1.6-3b", *, pretrained: bool = True, lay
         dataloader=GrainDataLoader.Config(
             dataset=SingleDatasetConfig(
                 source=LeRobotSource.Config(root=p["data"], max_episodes=None if episodes < 0 else episodes,
-                                            repeat_factor=1000, embodiment="libero_panda"),
+                                            repeat_factor=1000, embodiment="libero_panda", sampler=sampler,
+                                            shard_layout=(steps, world_size(), bs) if sampler == "gr00t_shards" else None,
+                                            shard_seed=env("GR00T_DATA_SEED", 42)),
                 processor=Gr00tN1d6Processor.Config(
                     tokenizer_dir=p["tokenizer"],
                     statistics_path=os.path.join(p["data"], "meta", "gr00t_statistics.json"),
@@ -136,14 +151,12 @@ def libero_recipe(flavor: str = "gr00t-n1.6-3b", *, pretrained: bool = True, lay
             collator=Gr00tN1d6Collator.Config(seq_len=seq_len, image_token_id=bb.image_token_id,
                                               tokens_per_image=tokens_per_image),
             seed=env("GR00T_DATA_SEED", 42),
+            shuffle=sampler == "uniform",
             read_options=grain.ReadOptions(num_threads=env("GR00T_DATA_THREADS", 2),
                                            prefetch_buffer_size=env("GR00T_DATA_PREFETCH", 64)),
         ),
         optim=Optim.Config(
-            optimizer=OptimizersContainer.Config(optimizers=[AdamW.Config(
-                pattern=r".*", lr=env("GR00T_LR", 1e-4), betas=(0.9, 0.999), eps=1e-8, weight_decay=1e-5,
-                fused=env("GR00T_FUSED_ADAMW", False),
-                foreach=env("GR00T_FOREACH", True) and not env("GR00T_FUSED_ADAMW", False))]),
+            optimizer=OptimizersContainer.Config(optimizers=optimizers),
             lr_scheduler=LRSchedulersContainer.Config(warmup_steps=warmup, decay_type="cosine", total_steps=lr_total),
             max_norm=1.0,
         ),
@@ -173,6 +186,9 @@ def gr00t_n1_6_libero10_full() -> Gr00tTrainer.Config:
       AdamW (0.9, 0.999), weight decay 1e-5, grad clip 1.0.
     - **Model:** ``nvidia/GR00T-N1.6-3B``, frozen VLM except the top 4 LLM layers (fp32), state
       dropout 0.8 (``--state-dropout-prob 0.8``), embodiment ``libero_panda`` (projector 2).
+    - **Data order:** Isaac-GR00T's sharded batches (``GR00T_SAMPLER=gr00t_shards``; ``datasets/lerobot/gr00t_shards.py``).
+      With i.i.d. batches the policy learns, from step ~8000, to read the half-open gripper of LIBERO's reset in the
+      wrist image as "holding the book" and fails task 5 (``docs/STATUS.md``).
     - **Other:** fp32 gradient reduce (as validated for N1.7), checkpoints every 2000 steps.
     - **NVIDIA's result:** 94.35% LIBERO-10 success (189/200; no released checkpoint).
 
@@ -182,6 +198,6 @@ def gr00t_n1_6_libero10_full() -> Gr00tTrainer.Config:
     for k, v in (("GR00T_EPISODES", "-1"), ("GR00T_BATCH", "10"), ("GR00T_GLOBAL_BATCH", "640"),
                  ("GR00T_STEPS", "20000"), ("GR00T_LR_TOTAL_STEPS", "20000"), ("GR00T_WARMUP", "1000"),
                  ("GR00T_LR", "1e-4"), ("GR00T_REDUCE_DTYPE", "float32"), ("GR00T_SAVE_EVERY", "2000"),
-                 ("GR00T_STATE_DROPOUT", "0.8")):
+                 ("GR00T_STATE_DROPOUT", "0.8"), ("GR00T_SAMPLER", "gr00t_shards")):
         os.environ.setdefault(k, v)
     return libero_recipe(episodes_default=-1)

@@ -1,8 +1,5 @@
 # GR00T N1.6 in torchtitan
 
-> **Work in progress.** The port matches Isaac-GR00T n1d6 numerically, but the LIBERO-10 fine-tune does not yet
-> reproduce NVIDIA's reported score (see Status below and `docs/STATUS.md`).
-
 A native torchtitan port of NVIDIA Isaac **GR00T N1.6** (`nvidia/GR00T-N1.6-3B`, Isaac-GR00T branch
 `n1d6`), fine-tuned on LIBERO-10 on Trainium2. Same structure, data source and tooling as
 [GR00T N1.7](../gr00t_n1_7/README.md); the action head, Qwen3 decoder modules, loss, trainer, Trackio
@@ -18,11 +15,16 @@ metrics, profiler, launcher and LIBERO evaluation harness are shared with it.
 | Normalization | min / max | q01 / q99 |
 | LIBERO embodiment | `libero_panda` (projector 2) | `libero_sim` (projector 2) |
 
-**Status:** numerics match Isaac-GR00T n1d6 (data, every block, loss, gradients, actions; `docs/STATUS.md`).
-The LIBERO-10 fine-tune with NVIDIA's recipe reaches 89.0% at step 6000 but ends at 84.5% +/- 1.3
-(5 seeds) vs NVIDIA's reported 94.35%: one task ("pick up the book and place it in the back compartment
-of the caddy") is learned and then lost after step 6000 (0.80 -> 0.03); the other nine average 93.6%.
-Open: Neuron eager / compiled block checks (`tests/block_battery.py --configs all`) and run-to-run variance.
+**Status:** numerics match Isaac-GR00T n1d6 (data, every block, loss, gradients, actions; on CPU and on
+Neuron eager / compiled; `docs/STATUS.md`). The LIBERO-10 fine-tune with NVIDIA's recipe scores
+**95.7% +/- 1.3** (5 seeds, step 20k) vs NVIDIA's reported 94.35%.
+
+**Batch order matters.** The recipe reproduces Isaac-GR00T's sharded batches (`GR00T_SAMPLER=gr00t_shards`,
+`datasets/lerobot/gr00t_shards.py`, checked against n1d6's own sampler code). With i.i.d. batches the
+same recipe ends at 84.5% +/- 1.3: from step ~8000 the policy reads the half-open gripper of LIBERO's
+reset (robosuite's `init_qpos`; every demonstration starts with the gripper open) in the wrist image as
+"holding the book" and fails "pick up the book and place it in the back compartment of the caddy"
+(0.03). `docs/STATUS.md` has the investigation (recordings, input attribution, ablations).
 
 ## Layout
 
@@ -30,6 +32,7 @@ Open: Neuron eager / compiled block checks (`tests/block_battery.py --configs al
 model/            eagle.py (SigLIP2, projector, backbone), action_head.py (N1.7 head + mask_token),
                   model.py (Gr00tN1d6Model), flavors.py, state_dict_adapter.py
 data/             processor.py (Eagle prompt / pixels, normalization), collator.py
+                  (batch order: datasets/lerobot/gr00t_shards.py, shared)
 components/       data.py (torchtitan SampleProcessor / Collator)
 recipes.py        gr00t_n1_6_libero10 (40 episodes), gr00t_n1_6_libero10_full (NVIDIA's recipe)
 eval/             policy_server.py (N1.6 policy for the shared LIBERO client)
@@ -54,18 +57,19 @@ Isaac-GR00T, it starts from N(0, 0.02). The state-dict adapter skips it on load 
 
 ```bash
 NPROC=64 RETRIES=20 MODULE=torchtitan_models.models.gr00t_n1_6.recipes CONFIG=gr00t_n1_6_libero10_full \
-    OUTPUT_DIR=outputs/n16_libero10_full bash torchtitan_models/scripts/train.sh
+    OUTPUT_DIR=outputs/n16_libero10 bash torchtitan_models/scripts/train.sh
 ```
 
 `gr00t_n1_6_libero10_full` is NVIDIA's published LIBERO-10 command (`examples/LIBERO/README.md`):
 20k steps, global batch 640, lr 1e-4 cosine with 5% warmup, weight decay 1e-5, state dropout 0.8,
-frozen VLM except the top 4 LLM layers. Knobs: see the `recipes.py` docstring (same `GR00T_*`
-variables as N1.7).
+frozen VLM except the top 4 LLM layers, and Isaac-GR00T's sharded batch order (needs global batch =
+ranks x micro-batch, i.e. 64 x 10, no gradient accumulation). Knobs: see the `recipes.py` docstring
+(same `GR00T_*` variables as N1.7, plus `GR00T_SAMPLER`, `GR00T_HF_WEIGHT_DECAY`, `GR00T_KEEP_CKPTS`).
 
 ## Evaluate
 
 ```bash
-CKPT=outputs/n16_libero10_full/checkpoint/step-20000 OUT=outputs/eval/n16.json SEEDS="0 1 2 3 4" \
+CKPT=outputs/n16_libero10/checkpoint/step-20000 OUT=outputs/eval/n16.json SEEDS="0 1 2 3 4" \
     bash torchtitan_models/models/gr00t_n1_6/scripts/eval_libero.sh
 ```
 
