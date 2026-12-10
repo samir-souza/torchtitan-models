@@ -1,8 +1,8 @@
 # torchtitan-models
 
 Native [torchtitan](https://github.com/pytorch/torchtitan) ports of robot foundation models
-(vision-language-action, VLA), with shared datasets, training tooling and a closed-loop simulator
-evaluation harness. Everything here was developed and validated on AWS Trainium2 (`torch_neuronx`,
+(vision-language-action, VLA) and vision-language models, with shared datasets, training tooling and
+evaluation harnesses (closed-loop LIBERO simulation for the VLAs, held-out VQA for the VLMs). Everything here was developed and validated on AWS Trainium2 (`torch_neuronx`,
 trn2.48xlarge, 64 NeuronCores). The models are native torchtitan code, not wrappers around
 `transformers`: `BaseModel` / `Module.Config` modules with `param_init`, flavors, a `StateDictAdapter`
 for the released checkpoints, FSDP2 and `torch.compile` regions.
@@ -18,6 +18,7 @@ and evaluated in the LIBERO simulator against the authors' released checkpoint w
 | NVIDIA Isaac **GR00T N1.7** (3B) | [`models/gr00t_n1_7`](torchtitan_models/models/gr00t_n1_7/README.md) | [Isaac-GR00T](https://github.com/NVIDIA/Isaac-GR00T) | parity with NVIDIA's LIBERO-10 release |
 | NVIDIA Isaac **GR00T N1.6** (3B) | [`models/gr00t_n1_6`](torchtitan_models/models/gr00t_n1_6/README.md) | Isaac-GR00T, branch `n1d6` | parity with NVIDIA's reported LIBERO-10 score |
 | Physical Intelligence **π0.5** (3.4B) | [`models/pi05`](torchtitan_models/models/pi05/README.md) | [openpi](https://github.com/Physical-Intelligence/openpi) | parity with openpi's LIBERO release |
+| Hugging Face **SmolVLM2** (256M) | [`models/smolvlm2`](torchtitan_models/models/smolvlm2/README.md) | [transformers](https://github.com/huggingface/transformers) `SmolVLMForConditionalGeneration` | logits / gradient parity; VQA fine-tune |
 
 ## Results: LIBERO-10 simulator success
 
@@ -31,6 +32,9 @@ Mean +/- std over evaluation seeds.
 | GR00T N1.7 | **92.4% +/- 0.9** (5 seeds, step 18k) | 93.1% +/- 0.8 (5 seeds) | n/a | 1.07 s/step at global batch 1024 (960 samples/s) |
 | GR00T N1.6 | **95.7% +/- 1.3** (5 seeds, step 20k) | no checkpoint released | 94.35% | 0.88 s/step at global batch 640 (730 samples/s) |
 | π0.5 | **91.2% +/- 0.5** (5 seeds, step 30k, EMA) | 92.1% +/- 1.0 (3 seeds) | 92.4% | 1.9-2.3 s/step at global batch 256 |
+
+SmolVLM2-256M (held-out Cauldron VQA, `models/smolvlm2`): exact match 62.0% for the release -> 76.9% after
+a 600-step full fine-tune on trn2 (answer loss 0.386 -> 0.187).
 
 Notes:
 - **GR00T N1.6:** the recipe reproduces Isaac-GR00T's sharded batch order. With i.i.d. batches the same
@@ -53,6 +57,7 @@ torchtitan_models/
   tools/                profile_report.py, loss_compare.py, tb_to_trackio.py, summarize_log.py
   datasets/lerobot/     LeRobot v2 dataset (parquet + mp4), embodiments (GR00T modality.json),
                         torchtitan source, prepare_libero.py
+  datasets/cauldron/    The Cauldron VQA subsets (Hugging Face datasets, held-out split), torchtitan source
   models/
     gr00t_n1_7/         model, data, components, recipes, eval (policy server + LIBERO client), scripts,
                         tests, benchmarks, docs
@@ -60,6 +65,7 @@ torchtitan_models/
                         trainer and eval harness, and the shared SigLIP modules
     common/             modules shared by several ports (SigLIP vision tower)
     pi05/               same layout; reuses the shared SigLIP modules, trainer and eval harness
+    smolvlm2/           multimodal decoder from torchtitan's Llama blocks + shared SigLIP; VQA eval
 requirements.txt        exact pip freeze of the training venv (Python 3.14, torch 2.14 + torch-neuronx 2.14.3)
 ```
 
@@ -96,12 +102,16 @@ mkdir -p assets/hf/pi05_libero_openpi_assets/assets/physical-intelligence/libero
   https://storage.googleapis.com/openpi-assets/checkpoints/pi05_libero/assets/physical-intelligence/libero/norm_stats.json
 ```
 
-**3. Dataset** (LIBERO-10 in LeRobot v2 format, `IPEC-COMMUNITY/libero_10_no_noops_1.0.0_lerobot`):
+SmolVLM2: `hf HuggingFaceTB/SmolVLM2-256M-Video-Instruct SmolVLM2-256M-Video-Instruct`.
+
+**3. Datasets** (LIBERO-10 in LeRobot v2 format, `IPEC-COMMUNITY/libero_10_no_noops_1.0.0_lerobot`;
+The Cauldron `cocoqa` + `tallyqa` for SmolVLM2):
 
 ```bash
 D=assets/data/libero_10_no_noops_1.0.0_lerobot
 PYTHONPATH=. venv/bin/python -m torchtitan_models.datasets.lerobot.prepare_libero --root $D --num-episodes -1   # + GR00T stats
 PYTHONPATH=. venv/bin/python -m torchtitan_models.models.pi05.data.norm_stats --data $D --out $D/meta/pi05_norm_stats.json
+PYTHONPATH=. venv/bin/python -m torchtitan_models.datasets.cauldron.source --root assets/data/the_cauldron  # 5.6 GB
 ```
 
 **4. LIBERO simulator** (Python 3.12 venv in `sim/`, headless EGL rendering):
@@ -122,11 +132,15 @@ NPROC=64 RETRIES=20 MODULE=torchtitan_models.models.gr00t_n1_6.recipes CONFIG=gr
     OUTPUT_DIR=outputs/n16 bash torchtitan_models/scripts/train.sh
 NPROC=64 RETRIES=20 MODULE=torchtitan_models.models.pi05.recipes CONFIG=pi05_libero10_full \
     OUTPUT_DIR=outputs/pi05 bash torchtitan_models/scripts/train.sh
+NPROC=64 MODULE=torchtitan_models.models.smolvlm2.recipes CONFIG=smolvlm2_cauldron \
+    OUTPUT_DIR=outputs/smolvlm2 bash torchtitan_models/scripts/train.sh
 
 # closed-loop LIBERO-10 (policy servers on NeuronCores, simulator clients on CPU); SEEDS runs seeds in parallel
 CKPT=outputs/n17/checkpoint/step-18000  OUT=outputs/eval/n17.json  SEEDS="0 1 2 3 4" bash torchtitan_models/models/gr00t_n1_7/scripts/eval_libero.sh
 CKPT=outputs/n16/checkpoint/step-20000  OUT=outputs/eval/n16.json  SEEDS="0 1 2 3 4" bash torchtitan_models/models/gr00t_n1_6/scripts/eval_libero.sh
 CKPT=outputs/pi05/checkpoint/step-30000 OUT=outputs/eval/pi05.json SEEDS="0 1 2 3 4" bash torchtitan_models/models/pi05/scripts/eval_libero.sh
+# held-out VQA (answer loss + exact match, CPU shards)
+WEIGHTS=outputs/smolvlm2/checkpoint/step-600 OUT=outputs/eval/smolvlm2.json bash torchtitan_models/models/smolvlm2/scripts/eval_vqa.sh
 ```
 
 Metrics go to TensorBoard (`outputs/<run>/tb`) and Trackio (`TRACKIO_DIR=outputs/trackio venv/bin/trackio show`).
@@ -163,6 +177,7 @@ The code in this repository is MIT-licensed ([LICENSE](LICENSE)). The ports foll
 against, the original implementations: [torchtitan](https://github.com/pytorch/torchtitan) (BSD-3-Clause),
 [Isaac-GR00T](https://github.com/NVIDIA/Isaac-GR00T) (Apache-2.0), [openpi](https://github.com/Physical-Intelligence/openpi)
 (Apache-2.0), [LeRobot](https://github.com/huggingface/lerobot) (Apache-2.0) and
-[LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) (MIT). See [NOTICE](NOTICE). Model weights
-are not included and are governed by their own licenses: NVIDIA Open Model License for GR00T, and
-Gemma terms for PaliGemma / π0.5.
+[LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) (MIT) and
+[transformers](https://github.com/huggingface/transformers) (Apache-2.0). See [NOTICE](NOTICE). Model weights
+are not included and are governed by their own licenses: NVIDIA Open Model License for GR00T,
+Gemma terms for PaliGemma / π0.5, and Apache-2.0 for SmolVLM2.

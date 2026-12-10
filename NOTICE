@@ -14,6 +14,11 @@ docstrings ("Mirrors ...", "follows ..."):
   (torchtitan_models/models/pi05/data/norm_stats.py), LIBERO evaluation protocol.
 * LeRobot (https://github.com/huggingface/lerobot), Apache License 2.0, Copyright (c) Hugging Face.
   LeRobot v2 dataset format; episode-end action-chunk padding semantics.
+* transformers (https://github.com/huggingface/transformers), Apache License 2.0, Copyright (c) Hugging Face.
+  SmolVLM2 model (SigLIP embeddings, Idefics3 / SmolVLM connector pixel shuffle, Llama decoder numerics);
+  the SmolVLM processor is used as a library for chat formatting and image tiling.
+* The Cauldron (https://huggingface.co/datasets/HuggingFaceM4/the_cauldron): VQA training / held-out data,
+  each subset under its source dataset's license.
 * LIBERO (https://github.com/Lifelong-Robot-Learning/LIBERO), MIT License. Simulator benchmark (installed separately).
 * robosuite (https://github.com/ARISE-Initiative/robosuite), MIT License. quat2axisangle in the LIBERO client.
 
