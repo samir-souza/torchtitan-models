@@ -82,19 +82,20 @@ def capture(m, seq_len: int, image: bool, fixtures: str) -> dict:
     return caps
 
 
-def apply_remat(block, name: str) -> None:
-    """Full activation recompute exactly as torchtitan's ``ActivationRematConfig(save_regions=[]).apply``."""
+def apply_remat(block, name: str, save: tuple[str, ...] = ()) -> None:
+    """Activation recompute as torchtitan's ``ActivationRematConfig(save_regions=save).apply`` (default: full)."""
     import torch_remat as remat
 
-    block.configure_remat_regions([], [])
+    block.configure_remat_regions(list(save), [])
     block.forward = remat.checkpoint(region_name=name, determinism_check="default",
                                      preserve_rng_state=False, saved_tensors_hooks=None)(block.forward)
 
 
-def run(block, args, kwargs, dev, dtype, upstream, iters: int, compiled: bool = False, remat: str = "") -> dict:
+def run(block, args, kwargs, dev, dtype, upstream, iters: int, compiled: bool = False, remat: str = "",
+        remat_save: tuple[str, ...] = ()) -> dict:
     block = copy.deepcopy(block).to(device=dev, dtype=dtype)
     if remat:  # full activation recompute as in training: torch_remat inside the compiled region
-        apply_remat(block, remat)
+        apply_remat(block, remat, remat_save)
     if compiled:  # after the device copy: deepcopy drops a compiled wrapper
         torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True  # as Qwen35TrnModel.parallelize
         block.compile(backend="neuron", dynamic=False)
@@ -146,6 +147,7 @@ def main() -> None:
     p.add_argument("--iters", type=int, default=3)
     p.add_argument("--no-image", action="store_true")
     p.add_argument("--remat", action="store_true", help="wrap the block in full activation recompute (torch_remat, as training)")
+    p.add_argument("--remat-save", default="", help="comma-separated remat regions to save (block-relative globs)")
     p.add_argument("--capacity", type=float, default=0.0, help="expert capacity factor (0 = dropless, for numerics)")
     p.add_argument("--ckpt", default=os.path.join(ASSETS, "hf", "Qwen3.5-35B-A3B-Base"))
     p.add_argument("--out", default=os.path.join(OUTPUTS, "qwen35_battery"))
@@ -170,7 +172,7 @@ def main() -> None:
                     o = o[0] if isinstance(o, tuple) else o
                     upstream = torch.randn(o.shape, generator=torch.Generator().manual_seed(2))
                 r = run(block, args, kwargs, dev, dtype, upstream, a.iters if dev == "neuron" else 1, compiled,
-                        BLOCKS[name] if a.remat else "")
+                        BLOCKS[name] if a.remat else "", tuple(filter(None, a.remat_save.split(","))))
             except Exception as e:  # noqa: BLE001
                 release()
                 report.setdefault(name, {})[cfg] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}

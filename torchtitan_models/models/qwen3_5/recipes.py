@@ -19,10 +19,12 @@ Environment knobs (defaults in brackets):
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
   QWEN35_COMPILE_MODE   none | blocks                                    [blocks]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
-  QWEN35_REMAT          none | full (recompute every block in backward)  [none]
+  QWEN35_REMAT          none | full (recompute each block in backward, saving ``QWEN35_REMAT_SAVE``)  [none]
+  QWEN35_REMAT_SAVE     comma-separated remat regions kept under ``full`` (block-relative globs)  [attention.in_proj_*]
   QWEN35_REDUCE_DTYPE   FSDP gradient reduce dtype                       [float32]
   QWEN35_FSDP_RESHARD   default | always | never                         [default]
   QWEN35_PRETRAINED     1 = load the checkpoint (truncated to the kept layers)  [1]
+  QWEN35_COMM_TIMEOUT   collective timeout for init + first step, seconds  [3600]
   QWEN35_SAVE_EVERY / QWEN35_LOG_FREQ / QWEN35_SEED / QWEN35_TRACKIO      [0 / 1 / 0 / 0]
 """
 
@@ -42,7 +44,7 @@ from torchtitan.components.data.text_datasets import TextProcessor  # noqa: E402
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss  # noqa: E402
 from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim, OptimizersContainer  # noqa: E402
 from torchtitan.components.tokenizer import HuggingFaceTokenizer  # noqa: E402
-from torchtitan.config import TrainingConfig  # noqa: E402
+from torchtitan.config import CommConfig, TrainingConfig  # noqa: E402
 from torchtitan.config.configs import DebugConfig  # noqa: E402
 from torchtitan.config.parallelism import ParallelismConfig  # noqa: E402
 from torchtitan.distributed.activation_remat import ActivationRematConfig  # noqa: E402
@@ -52,6 +54,12 @@ from torchtitan_models.components.metrics import TrackioMetricsProcessor  # noqa
 from torchtitan_models.models.gr00t_n1_7.recipes import env, profiler_config, world_size  # noqa: E402
 from torchtitan_models.models.qwen3_5.model import build_model_config  # noqa: E402
 from torchtitan_models.paths import ASSETS  # noqa: E402
+
+
+# Saved under full recompute: the GDN input projections. Recomputing them together with the GDN core inside the
+# compiled backward gives wrong gradients on Neuron (and a neuronx-cc internal error at 2048 tokens; docs/STATUS.md).
+# Cost: ~12k values per token per GDN layer (q, k, v, z, a, b).
+REMAT_SAVE_DEFAULT = "attention.in_proj_*"
 
 
 def _optional_int(name: str) -> int | None:
@@ -113,10 +121,15 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
         metrics=TrackioMetricsProcessor.Config(
             log_freq=env("QWEN35_LOG_FREQ", 1), enable_tensorboard=True, enable_trackio=env("QWEN35_TRACKIO", False),
             trackio_project="qwen3.5", trackio_run_name=env("QWEN35_TRACKIO_RUN", "") or None),
-        activation_remat=ActivationRematConfig(save_regions=[]) if remat == "full" else None,
+        activation_remat=(ActivationRematConfig(save_regions=[r for r in env("QWEN35_REMAT_SAVE", REMAT_SAVE_DEFAULT)
+                                                               .split(",") if r])
+                          if remat == "full" else None),
         checkpointer=checkpointer,
         validator=None,
         debug=DebugConfig(seed=env("QWEN35_SEED", 0)),
+        # the first step compiles every block's forward and backward (minutes per graph at 4096 tokens); ranks that
+        # finish first wait in a collective. torch-neuronx honours only the process-group creation timeout.
+        comm=CommConfig(init_timeout_seconds=env("QWEN35_COMM_TIMEOUT", 3600)),
         profiler=profiler_config(),
     )
 

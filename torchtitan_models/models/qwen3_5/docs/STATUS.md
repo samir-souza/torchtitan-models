@@ -67,14 +67,44 @@ gradient per iteration (34.8 GB needed at 4096 tokens); ``unbind`` once keeps it
 gradient reduce, reshard after forward: 20 steps, loss 10.98 -> 7.41 (the truncated 4-layer model starts far from
 a language model), grad norm 102 -> 9.2, 622 tokens/s per core (3.3 s/step), peak HBM 16-20 GiB of 24.
 
-Open issue (that run's step time is not a compiled number): with activation recompute, dynamo fell back to eager
-for every decoder layer (a SPMD mesh-stack push / pop inside the checkpoint HOP; fixed with
-``skip_fwd_side_effects_in_bwd_under_checkpoint``, ``model.py``). Compiled with the recompute inside the graph, the
-GDN block then gets wrong gradients on Neuron (fp32, 256 tokens: output exact, gradients rel. error 1-200; at 2048
-tokens neuronx-cc fails with NCC_IBCG902). Same with plain ``torch.utils.checkpoint``; exact on CPU (``aot_eager``);
-every GDN piece (chunked rule, inverse, masks, l2norm, inner GDN, kernel, norm, single projections) is exact when
-checkpointed alone; MoE and full attention are correct under recompute. An eager checkpoint around the compiled
-forward is correct but runs eagerly (torch.compile falls back under torch_remat's dispatch mode).
+### Activation recompute on Neuron (``QWEN35_REMAT=full``)
+
+That run's step time is not a compiled number: under torchtitan's activation remat, dynamo fell back to eager for
+every decoder layer. Three Neuron-specific fixes make the recompute run inside each compiled block:
+
+1. dynamo refused the SPMD mesh-stack push / pop inside the checkpoint HOP (it is balanced; not replaying it is
+   correct): ``skip_fwd_side_effects_in_bwd_under_checkpoint`` (``model.py``).
+2. Recomputing the GDN input projections together with the GDN core inside the compiled backward gives wrong
+   gradients on Neuron (fp32, 256 tokens: output exact, gradients rel. error 1-200; same with plain
+   ``torch.utils.checkpoint``; exact on CPU ``aot_eager``; every piece exact when checkpointed alone, and a
+   synthetic projection + conv / gate / chunked-rule reproduction is exact too, so this needs the full block):
+   the recipe keeps the remat regions ``attention.in_proj_*`` (``QWEN35_REMAT_SAVE``; ~12k values per token per
+   GDN layer).
+3. Recomputing the MoE dispatch index math (one-hot, blocked cumsum, slots) crashes neuronx-cc at 2048 tokens
+   (NCC_IBCG902 "Cannot reinterpret to dtype with different size"): ``StaticRoutedExperts`` keeps the dispatch
+   slots in a retained remat region, like torchtitan's routing decision they derive from.
+
+(An eager checkpoint around a compiled forward is correct but runs eagerly: torch.compile falls back under
+torch_remat's dispatch mode.)
+
+2048 tokens, compiled bf16 with recompute (``block_battery --remat --remat-save '*in_proj_*'``):
+
+| block | fwd + bwd + recompute | errors vs CPU fp32 (out / in grad / worst param grad) |
+|---|---:|---|
+| layer 0 (GDN + MoE) | 305 ms | 3.4e-3 / 1.3e-2 / 6.3e-2 |
+| layer 3 (attention + MoE) | 170 ms | 3.5e-3 / 1.5e-2 / 6.7e-2 |
+| GDN alone | 218 ms | 5.5e-3 / 1.0e-2 / 2.3e-2 |
+| MoE alone | 68 ms | 2.4e-2 / 3.1e-2 / 4.7e-2 |
+| vision block | 6.9 ms | 4.9e-3 / 7.7e-3 / 1.6e-2 |
+
+With these, the same minified run (8 steps, profiled): loss 10.98 -> 8.43 (matches the eager run to 3-4 digits),
+720 tokens/s per core (2.85 s/step; eager 622), peak 15.8 GiB. The compiled blocks are now a small part of the
+step (rank 0, profiled step: compiled forward 0.58 s, compiled backward with recompute 1.16 s). Device time is
+FSDP2 moving the stacked expert weights (``[256, 2, 512, 2048]`` + ``[256, 2048, 512]``, 1.6 GB bf16 per layer):
+``aten::cat`` 6.8 s (torch-neuronx's ``reduce_scatter_single`` and the all-gather copy-out concatenate), all-gather
+4.5 s, ``constant_pad_nd`` / ``chunk_cat`` / ``split_with_sizes_copy`` 3.3 s; with remat and reshard-after-forward
+every layer's experts are gathered twice per step. Expert parallelism removes this traffic (each rank keeps its
+experts; only tokens move).
 
 At 4096 tokens the same setup fits step 1 (16.3 GiB) but runs out of memory at step 2 once Adam state exists.
 FSDP2 alone holds, per decoder layer, the gathered experts (1.7 GB bf16), their gradients and the reduce copy,

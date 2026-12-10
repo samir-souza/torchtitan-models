@@ -18,6 +18,7 @@ import math
 from dataclasses import dataclass
 
 import torch
+import torch_remat as remat
 
 from torchtitan.models.common.moe.moe import RoutedExperts
 
@@ -52,20 +53,28 @@ class StaticRoutedExperts(RoutedExperts):
             return num_tokens
         return min(num_tokens, math.ceil(num_tokens * top_k / self.num_experts * self.capacity_factor))
 
+    def _dispatch_slots(self, topk_expert_ids_TK: torch.Tensor, c: int) -> torch.Tensor:
+        """Row of each (token, expert) assignment in the ``[E * C + 1]`` buffer; ``E * C`` = dropped."""
+        e = self.num_experts
+        expert_N = topk_expert_ids_TK.reshape(-1)
+        onehot_NE = torch.nn.functional.one_hot(expert_N, e).to(torch.int32)
+        slot_N = (blocked_cumsum(onehot_NE) * onehot_NE).sum(-1) - 1                # rank within its expert
+        return torch.where(slot_N < c, expert_N * c + slot_N, e * c)
+
     def forward(self, x_TD: torch.Tensor, topk_scores_TK: torch.Tensor, topk_expert_ids_TK: torch.Tensor,
                 num_local_tokens_per_expert_E: torch.Tensor, *, padding_mask_T: torch.Tensor | None = None) -> torch.Tensor:
         del num_local_tokens_per_expert_E, padding_mask_T
         t, d = x_TD.shape
         k = topk_expert_ids_TK.shape[1]
         e, c = self.num_experts, self.capacity(t, k)
-        expert_N = topk_expert_ids_TK.reshape(-1)                                   # N = T * K, token-major
-        token_N = torch.arange(t, device=x_TD.device).repeat_interleave(k)
-        onehot_NE = torch.nn.functional.one_hot(expert_N, e).to(torch.int32)
-        slot_N = (blocked_cumsum(onehot_NE) * onehot_NE).sum(-1) - 1                # rank within its expert
-        keep_N = slot_N < c
-        dest_N = torch.where(keep_N, expert_N * c + slot_N, e * c)                  # e * c = drop slot
+        token_N = torch.arange(t, device=x_TD.device).repeat_interleave(k)       # N = T * K, token-major
+        # Retained under activation remat, like torchtitan's routing decision it derives from: recomputing this
+        # integer index math inside the compiled backward fails in neuronx-cc (NCC_IBCG902, 2048 tokens).
+        dest_N = remat.region(self._dispatch_slots, self.remat_region_name("dispatch_slots"),
+                              recompute=False)(topk_expert_ids_TK, c)
+        remat.recompute_needs_tensor(dest_N)
         if not torch.compiler.is_compiling():
-            self.last_dropped = int((~keep_N).sum())
+            self.last_dropped = int((dest_N == e * c).sum())
         w13 = self.w13.weight                                                       # [E, 2, F, D]
         x_ND = x_TD[token_N].to(w13.dtype)
         buf = x_TD.new_zeros(e * c + 1, d, dtype=w13.dtype).index_copy(0, dest_N, x_ND)
