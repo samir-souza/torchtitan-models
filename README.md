@@ -16,6 +16,7 @@ and evaluated in the LIBERO simulator against the authors' released checkpoint w
 | Model | Package | Reference implementation | Status |
 |---|---|---|---|
 | NVIDIA Isaac **GR00T N1.7** (3B) | [`models/gr00t_n1_7`](torchtitan_models/models/gr00t_n1_7/README.md) | [Isaac-GR00T](https://github.com/NVIDIA/Isaac-GR00T) | parity with NVIDIA's LIBERO-10 release |
+| NVIDIA Isaac **GR00T N1.6** (3B) | [`models/gr00t_n1_6`](torchtitan_models/models/gr00t_n1_6/README.md) | Isaac-GR00T, branch `n1d6` | parity with NVIDIA's reported LIBERO-10 score |
 | Physical Intelligence **π0.5** (3.4B) | [`models/pi05`](torchtitan_models/models/pi05/README.md) | [openpi](https://github.com/Physical-Intelligence/openpi) | parity with openpi's LIBERO release |
 | Hugging Face **SmolVLM2** (256M) | [`models/smolvlm2`](torchtitan_models/models/smolvlm2/README.md) | [transformers](https://github.com/huggingface/transformers) `SmolVLMForConditionalGeneration` | logits / gradient parity; VQA fine-tune |
 
@@ -29,12 +30,17 @@ Mean +/- std over evaluation seeds.
 | Model | This repo: fine-tuned on trn2 | Authors' checkpoint in this harness | Authors' published | Training throughput (64 NeuronCores) |
 |---|---|---|---|---|
 | GR00T N1.7 | **92.4% +/- 0.9** (5 seeds, step 18k) | 93.1% +/- 0.8 (5 seeds) | n/a | 1.07 s/step at global batch 1024 (960 samples/s) |
+| GR00T N1.6 | **95.7% +/- 1.3** (5 seeds, step 20k) | no checkpoint released | 94.35% | 0.88 s/step at global batch 640 (730 samples/s) |
 | π0.5 | **91.2% +/- 0.5** (5 seeds, step 30k, EMA) | 92.1% +/- 1.0 (3 seeds) | 92.4% | 1.9-2.3 s/step at global batch 256 |
 
 SmolVLM2-256M (held-out Cauldron VQA, `models/smolvlm2`): exact match 62.0% for the release -> 76.9% after
 a 600-step full fine-tune on trn2 (answer loss 0.386 -> 0.187).
 
 Notes:
+- **GR00T N1.6:** the recipe reproduces Isaac-GR00T's sharded batch order. With i.i.d. batches the same
+  recipe scores 84.5% +/- 1.3: the policy learns to read LIBERO's half-open reset gripper as "holding the
+  book" and fails one task ([STATUS](torchtitan_models/models/gr00t_n1_6/docs/STATUS.md)). Ports should
+  copy the reference's batch construction, not only its per-sample processing.
 - **π0.5:** openpi trains on all four LIBERO suites; this repo fine-tunes on LIBERO-10 only, the
   same data as the GR00T N1.7 fine-tune.
 
@@ -55,6 +61,8 @@ torchtitan_models/
   models/
     gr00t_n1_7/         model, data, components, recipes, eval (policy server + LIBERO client), scripts,
                         tests, benchmarks, docs
+    gr00t_n1_6/         same layout; reuses the N1.7 action head, Qwen3 decoder, loss,
+                        trainer and eval harness, and the shared SigLIP modules
     common/             modules shared by several ports (SigLIP vision tower)
     pi05/               same layout; reuses the shared SigLIP modules, trainer and eval harness
     smolvlm2/           multimodal decoder from torchtitan's Llama blocks + shared SigLIP; VQA eval
@@ -82,6 +90,10 @@ python3.14 -m venv venv && venv/bin/pip install -r requirements.txt   # includes
 hf() { venv/bin/python -c "from huggingface_hub import snapshot_download as s; s('$1', local_dir='assets/hf/$2')"; }
 hf nvidia/GR00T-N1.7-3B GR00T-N1.7-3B;  hf Qwen/Qwen3-VL-2B-Instruct Qwen3-VL-2B-Instruct     # GR00T N1.7
 hf nvidia/GR00T-N1.7-LIBERO GR00T-N1.7-LIBERO                                                 # N1.7 reference: libero_10/
+hf nvidia/GR00T-N1.6-3B GR00T-N1.6-3B                                                         # GR00T N1.6
+git clone --depth 1 -b n1d6 https://github.com/NVIDIA/Isaac-GR00T assets/ref/Isaac-GR00T-n1d6 && \
+  mkdir -p assets/hf/Eagle-Block2A-2B-v2 && cp assets/ref/Isaac-GR00T-n1d6/gr00t/model/modules/nvidia/Eagle-Block2A-2B-v2/\
+{vocab.json,merges.txt,tokenizer_config.json,added_tokens.json,special_tokens_map.json,chat_template.json} assets/hf/Eagle-Block2A-2B-v2/
 hf lerobot/pi05_base pi05_base;  hf lerobot/pi05_libero pi05_libero                           # π0.5 (= openpi's weights)
 mkdir -p assets/hf/paligemma_tokenizer && curl -o assets/hf/paligemma_tokenizer/paligemma_tokenizer.model \
   https://storage.googleapis.com/big_vision/paligemma_tokenizer.model
@@ -106,7 +118,8 @@ PYTHONPATH=. venv/bin/python -m torchtitan_models.datasets.cauldron.source --roo
 `bash torchtitan_models/models/gr00t_n1_7/scripts/setup_libero_sim.sh`
 
 **5. Reference environments** (optional, only for the parity tests): each model's
-`tests/reference/setup_reference_env.sh` (π0.5: openpi with transformers 4.53 + openpi's patches). N1.7's reference runs in the training venv
+`tests/reference/setup_reference_env.sh` (N1.6: Isaac-GR00T n1d6 with transformers 4.51; π0.5: openpi
+with transformers 4.53 + openpi's patches). N1.7's reference runs in the training venv
 (`git clone --depth 1 https://github.com/NVIDIA/Isaac-GR00T assets/ref/Isaac-GR00T`).
 
 ## Train and evaluate
@@ -115,6 +128,8 @@ PYTHONPATH=. venv/bin/python -m torchtitan_models.datasets.cauldron.source --roo
 # MODULE = recipe module, CONFIG = recipe function (see each model's README / recipes.py docstring)
 NPROC=64 RETRIES=20 MODULE=torchtitan_models.models.gr00t_n1_7.recipes CONFIG=gr00t_n1_7_libero10_full \
     OUTPUT_DIR=outputs/n17 bash torchtitan_models/scripts/train.sh
+NPROC=64 RETRIES=20 MODULE=torchtitan_models.models.gr00t_n1_6.recipes CONFIG=gr00t_n1_6_libero10_full \
+    OUTPUT_DIR=outputs/n16 bash torchtitan_models/scripts/train.sh
 NPROC=64 RETRIES=20 MODULE=torchtitan_models.models.pi05.recipes CONFIG=pi05_libero10_full \
     OUTPUT_DIR=outputs/pi05 bash torchtitan_models/scripts/train.sh
 NPROC=64 MODULE=torchtitan_models.models.smolvlm2.recipes CONFIG=smolvlm2_cauldron \
@@ -122,6 +137,7 @@ NPROC=64 MODULE=torchtitan_models.models.smolvlm2.recipes CONFIG=smolvlm2_cauldr
 
 # closed-loop LIBERO-10 (policy servers on NeuronCores, simulator clients on CPU); SEEDS runs seeds in parallel
 CKPT=outputs/n17/checkpoint/step-18000  OUT=outputs/eval/n17.json  SEEDS="0 1 2 3 4" bash torchtitan_models/models/gr00t_n1_7/scripts/eval_libero.sh
+CKPT=outputs/n16/checkpoint/step-20000  OUT=outputs/eval/n16.json  SEEDS="0 1 2 3 4" bash torchtitan_models/models/gr00t_n1_6/scripts/eval_libero.sh
 CKPT=outputs/pi05/checkpoint/step-30000 OUT=outputs/eval/pi05.json SEEDS="0 1 2 3 4" bash torchtitan_models/models/pi05/scripts/eval_libero.sh
 # held-out VQA (answer loss + exact match, CPU shards)
 WEIGHTS=outputs/smolvlm2/checkpoint/step-600 OUT=outputs/eval/smolvlm2.json bash torchtitan_models/models/smolvlm2/scripts/eval_vqa.sh
@@ -137,6 +153,7 @@ PYTHONPATH=. TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest torchtitan_models 
 PYTHONPATH=. TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest torchtitan_models/models/<model>/tests -m slow -s # parity vs reference
 PYTHONPATH=. python -m pytest torchtitan_models/models/gr00t_n1_7/tests -m neuron                              # Trainium accuracy
 PYTHONPATH=. python -m torchtitan_models.models.gr00t_n1_7.tests.block_battery all                           # per-block CPU / Neuron battery
+PYTHONPATH=. python -m torchtitan_models.models.gr00t_n1_6.tests.block_battery all [--configs cpu]           # N1.6: + vs Isaac-GR00T n1d6
 PYTHONPATH=. python -m torchtitan_models.models.<model>.tests.integration_tests outputs/<empty_dir>            # torchrun jobs on Trainium
 ```
 

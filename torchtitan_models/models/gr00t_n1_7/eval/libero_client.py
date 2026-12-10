@@ -72,8 +72,17 @@ OPENPI_SETTLE_STEPS = 10
 OPENPI_NOOP = [0.0] * 6 + [-1.0]
 
 
-def worker(conn, suite_name: str, task_id: int) -> None:
-    """One env (one task) per process; commands: reset(seed) / step(actions [k, 7])."""
+def _record(obs: dict) -> tuple[np.ndarray, dict]:
+    """One recorded env step: [agent view | wrist view] RGB frame + end-effector / gripper / object positions."""
+    frame = np.concatenate([obs["agentview_image"][::-1, ::-1], obs["robot0_eye_in_hand_image"][::-1, ::-1]], axis=1)
+    keys = [k for k in obs if k.endswith("_pos") or k in ("robot0_gripper_qpos", "robot0_eef_quat")]
+    return np.ascontiguousarray(frame), {k: np.asarray(obs[k], np.float32) for k in keys}
+
+
+def worker(conn, suite_name: str, task_id: int, record: bool = False) -> None:
+    """One env (one task) per process; commands: reset(seed) / step(actions [k, 7]).
+
+    With ``record``, ``step`` also returns every env step's frame and positions (``_record``)."""
     from libero.libero import benchmark, get_libero_path
     from libero.libero.envs import OffScreenRenderEnv
 
@@ -85,8 +94,11 @@ def worker(conn, suite_name: str, task_id: int) -> None:
     while True:
         cmd, arg = conn.recv()
         if cmd == "reset":
-            env.seed(int(arg))
+            seed, settle = arg if isinstance(arg, tuple) else (arg, 0)
+            env.seed(int(seed))
             obs = env.reset()
+            for _ in range(int(settle)):  # diagnostic: open the gripper before the policy starts
+                obs, _, _, _ = env.step(OPENPI_NOOP)
             conn.send(process_obs(obs) + (False, 0))
         elif cmd == "reset_init":  # openpi: fixed initial state + settle steps
             seed, idx, settle = arg
@@ -104,14 +116,16 @@ def worker(conn, suite_name: str, task_id: int) -> None:
                 obs, _, _, _ = env.step(OPENPI_NOOP)
             conn.send(process_obs(obs) + (False, 0))
         elif cmd == "step":
-            success, n = False, 0
+            success, n, rec = False, 0, []
             for act in arg:
                 obs, _, _, _ = env.step(act)
                 n += 1
+                if record:
+                    rec.append(_record(obs) + (np.asarray(act, np.float32),))
                 if env.check_success():
                     success = True
                     break
-            conn.send(process_obs(obs) + (success, n))
+            conn.send(process_obs(obs) + (success, n) + ((rec,) if record else ()))
         elif cmd == "close":
             env.close()
             conn.close()
@@ -130,7 +144,13 @@ def main() -> None:
     p.add_argument("--protocol", choices=("gr00t", "openpi"), default="gr00t")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", required=True)
+    p.add_argument("--settle-steps", type=int, default=0,
+                   help="gr00t protocol: no-op steps with the gripper open after reset (diagnostic; NVIDIA's eval uses 0)")
+    p.add_argument("--video-dir", default="", help="write task<t>_ep<e>_{success,fail}.mp4 + .npz (positions, actions)")
     a = p.parse_args()
+    record = bool(a.video_dir)
+    if record:
+        os.makedirs(a.video_dir, exist_ok=True)
     if a.max_steps is None:
         a.max_steps = 720 if a.protocol == "gr00t" else OPENPI_MAX_STEPS[a.suite]
     if a.n_action_steps is None:
@@ -153,7 +173,7 @@ def main() -> None:
             if not eps:
                 continue
             parent, child = ctx.Pipe()
-            proc = ctx.Process(target=worker, args=(child, a.suite, t), daemon=True)
+            proc = ctx.Process(target=worker, args=(child, a.suite, t, record), daemon=True)
             proc.start()
             workers.append({"conn": parent, "proc": proc, "task": t, "episodes": eps, "cur": None})
     for w in workers:
@@ -172,9 +192,25 @@ def main() -> None:
         if a.protocol == "openpi":
             w["conn"].send(("reset_init", (seed, ep, OPENPI_SETTLE_STEPS)))
         else:
-            w["conn"].send(("reset", seed))
+            w["conn"].send(("reset", (seed, a.settle_steps)))
         w["cur"] = {"episode": ep, "seed": seed, "steps": 0}
+        w["rec"] = []
         return True
+
+    def save_episode(w, success: bool) -> None:
+        import cv2
+
+        name = os.path.join(a.video_dir, f"task{w['task']}_ep{w['cur']['episode']:02d}_{'success' if success else 'fail'}")
+        frames = [r[0] for r in w["rec"]]
+        if frames:
+            h, wd = frames[0].shape[:2]
+            vw = cv2.VideoWriter(name + ".mp4", cv2.VideoWriter_fourcc(*"mp4v"), 20, (wd, h))
+            for f in frames:
+                vw.write(cv2.cvtColor(f, cv2.COLOR_RGB2BGR))
+            vw.release()
+        keys = w["rec"][0][1].keys() if w["rec"] else []
+        np.savez_compressed(name + ".npz", actions=np.stack([r[2] for r in w["rec"]]) if w["rec"] else np.zeros((0, 7)),
+                            **{k: np.stack([r[1][k] for r in w["rec"]]) for k in keys})
 
     for w in workers:
         start_next(w)
@@ -194,10 +230,14 @@ def main() -> None:
             w["conn"].send(("step", act[:budget]))
         new_pending = {}
         for w in active:
-            frm, st, success, n = w["conn"].recv()
+            frm, st, success, n, *rec = w["conn"].recv()
+            if record:
+                w["rec"] += rec[0]
             w["cur"]["steps"] += n
             if success or w["cur"]["steps"] >= a.max_steps:
                 results.append({"task": w["task"], "language": w["lang"], **w["cur"], "success": bool(success)})
+                if record:
+                    save_episode(w, bool(success))
                 done = sum(1 for r in results)
                 rate = sum(r["success"] for r in results) / done
                 print(f"[{time.time() - t_start:6.0f}s] task {w['task']} ep {w['cur']['episode']:2d}: "

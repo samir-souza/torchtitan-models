@@ -8,7 +8,7 @@ docstrings ("Mirrors ...", "follows ..."):
 * torchtitan (https://github.com/pytorch/torchtitan), BSD 3-Clause License, Copyright (c) Meta Platforms, Inc.
   Model protocol, trainer, data and checkpoint components that this code extends.
 * Isaac-GR00T (https://github.com/NVIDIA/Isaac-GR00T), Apache License 2.0, Copyright (c) NVIDIA CORPORATION.
-  GR00T N1.7 model, data processing, image augmentation, statistics and LIBERO evaluation protocol.
+  GR00T N1.7 / N1.6 model, data processing, image augmentation, statistics and LIBERO evaluation protocol.
 * openpi (https://github.com/Physical-Intelligence/openpi), Apache License 2.0, Copyright (c) Physical Intelligence.
   π0.5 model, input pipeline (resize_with_pad, tokenization, quantile normalization), RunningStats
   (torchtitan_models/models/pi05/data/norm_stats.py), LIBERO evaluation protocol.
