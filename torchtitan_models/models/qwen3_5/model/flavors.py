@@ -21,7 +21,7 @@ import dataclasses
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common import Linear
 from torchtitan.models.common.attention.gdn import InnerGDN
-from torchtitan.models.common.moe.moe import RoutedExperts, TokenChoiceTopKRouter
+from torchtitan.models.common.moe.moe import RoundRobinTokenChoiceTopKRouter, RoutedExperts, TokenChoiceTopKRouter
 from torchtitan.models.common.nn_modules import GELU
 from torchtitan.models.common.vision_encoder import VisionAttention
 from torchtitan.models.qwen3_5 import flavors as tt_flavors
@@ -57,8 +57,9 @@ def _replace_all(root, cls, make) -> int:
 def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallelism: ParallelismConfig | None = None,
                        layers: int | None = None, vision_layers: int | None = None,
                        capacity_factor: float | None = 2.0, gdn_chunk: int = 64,
-                       image_size: int = 448, router_aux_loss: bool = True, compile_mode: str = "blocks",
-                       compile_backend: str = "neuron") -> Qwen35TrnModel.Config:
+                       image_size: int = 448, router_aux_loss: bool = True, uniform_routing: bool = False,
+                       compile_mode: str = "blocks", compile_backend: str = "neuron",
+                       skip_vision_text_only: bool = False) -> Qwen35TrnModel.Config:
     parallelism = parallelism or ParallelismConfig()
     for name in ("tensor_parallel_degree", "context_parallel_degree", "pipeline_parallel_degree"):
         if getattr(parallelism, name, 1) not in (1, -1):
@@ -80,6 +81,11 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
         old = attn.inner_attention
         attn.inner_attention = CausalSDPA.Config(seq_len=seq_len, **{k: v for k, v in _fields(old).items()
                                                                     if k in ("param_init", "sharding_config")})
+    if uniform_routing:  # forced uniform expert load: torchtitan's round-robin router (exact balance, T * K / E
+        # assignments per expert; scores still from the router gate). Known issue: with activation recompute inside
+        # the compiled GDN layer neuronx-cc fails on it (NCC_IBCG902, 4096 tokens; docs/STATUS.md).
+        _replace_all(cfg, TokenChoiceTopKRouter.Config,
+                     lambda old: RoundRobinTokenChoiceTopKRouter.Config(**_fields(old)))
     if not router_aux_loss:  # e.g. parity with Hugging Face's plain next-token loss
         for _, router, _, _ in cfg.traverse(TokenChoiceTopKRouter.Config):
             router.aux_loss = None
@@ -104,4 +110,5 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
     # blocks around every Linear (and fall back to eager there).
     for _, lin, _, _ in cfg.traverse(Linear.Config):
         lin.inplace_wgrad_accum = False
-    return Qwen35TrnModel.Config(**_fields(cfg), compile_mode=compile_mode, compile_backend=compile_backend)
+    return Qwen35TrnModel.Config(**_fields(cfg), compile_mode=compile_mode, compile_backend=compile_backend,
+                                 skip_vision_text_only=skip_vision_text_only)

@@ -58,6 +58,9 @@ class Qwen35TrnModel(Qwen35Model):
     class Config(Qwen35Model.Config):
         compile_mode: str = "blocks"
         compile_backend: str = "neuron"
+        skip_vision_text_only: bool = False
+        """Text-only batches skip the vision encoder entirely (no zero-weight dummy pass): its parameters get no
+        gradient. For text-only benchmarks matching a setup whose vision tower is built but never run."""
 
     def parallelize(self, *, parallelism_context: ParallelismContext, training: TrainingConfig,
                     parallelism: ParallelismConfig, local_compile_regions: list[str],
@@ -172,6 +175,8 @@ class Qwen35TrnModel(Qwen35Model):
         del pixel_values_videos, grid_thw_videos, video_vision_bank_indices_T
         embeds = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
         if self.vision_encoder is None:
+            return embeds
+        if (pixel_values is None or grid_thw is None) and self.config.skip_vision_text_only:
             return embeds
         if pixel_values is None or grid_thw is None:  # text-only batch: keep the vision parameters in the graph
             g = self.vision_encoder.spatial_merge_size

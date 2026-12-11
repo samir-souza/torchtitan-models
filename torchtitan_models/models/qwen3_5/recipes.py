@@ -18,6 +18,8 @@ Environment knobs (defaults in brackets):
   QWEN35_STEPS / QWEN35_LR / QWEN35_WARMUP                               [100 / 1e-5 / 10]
   QWEN35_EP             expert-parallel degree (static all-to-all; experts shard over the rest by FSDP)  [1]
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
+  QWEN35_UNIFORM_ROUTING 1 = forced uniform expert load (round-robin router; exact with capacity 1.0)  [0]
+  QWEN35_SKIP_VISION    1 = text-only batches do not run the vision encoder at all  [0]
   QWEN35_COMPILE_MODE   none | blocks                                    [blocks]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
   QWEN35_REMAT          none | full (recompute each block in backward, saving ``QWEN35_REMAT_SAVE``)  [none]
@@ -25,6 +27,7 @@ Environment knobs (defaults in brackets):
   QWEN35_REDUCE_DTYPE   FSDP gradient reduce dtype                       [float32]
   QWEN35_FSDP_RESHARD   default | always | never                         [default]
   QWEN35_PRETRAINED     1 = load the checkpoint (truncated to the kept layers)  [1]
+  QWEN35_ADAM           fused (torch-neuronx's NKI AdamW kernel) | foreach | single  [fused]
   QWEN35_COMM_TIMEOUT   collective timeout for init + first step, seconds  [3600]
   QWEN35_SAVE_EVERY / QWEN35_LOG_FREQ / QWEN35_SEED / QWEN35_TRACKIO      [0 / 1 / 0 / 0]
 """
@@ -80,12 +83,17 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
     parallelism = ParallelismConfig(data_parallel_replicate_degree=1, data_parallel_shard_degree=-1,
                                     expert_parallel_degree=env("QWEN35_EP", 1),
                                     fsdp_reshard_after_forward=env("QWEN35_FSDP_RESHARD", "default"))
+    adam = env("QWEN35_ADAM", "fused")
+    if adam not in ("fused", "foreach", "single"):
+        raise ValueError(f"QWEN35_ADAM must be fused, foreach or single, got {adam!r}")
     remat = env("QWEN35_REMAT", "none")
     if remat not in ("none", "full"):
         raise ValueError(f"QWEN35_REMAT must be none or full, got {remat!r}")
     model = build_model_config(flavor, seq_len=seq_len, parallelism=parallelism,
                                layers=_optional_int("QWEN35_LAYERS"), vision_layers=_optional_int("QWEN35_VISION_LAYERS"),
                                capacity_factor=env("QWEN35_CAPACITY", 2.0),
+                               uniform_routing=env("QWEN35_UNIFORM_ROUTING", False),
+                               skip_vision_text_only=env("QWEN35_SKIP_VISION", False),
                                compile_mode=env("QWEN35_COMPILE_MODE", "blocks"))
     checkpointer = None
     if pretrained or save_every > 0:
@@ -115,7 +123,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
         optim=Optim.Config(
             optimizer=OptimizersContainer.Config(optimizers=[AdamW.Config(
                 pattern=r".*", lr=env("QWEN35_LR", 1e-5), betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1,
-                fused=False, foreach=True)]),
+                fused=adam == "fused", foreach=adam == "foreach")]),
             lr_scheduler=LRSchedulersContainer.Config(warmup_steps=min(env("QWEN35_WARMUP", 10), max(1, steps // 2)),
                                                       decay_ratio=1.0, decay_type="cosine", min_lr_factor=0.1,
                                                       total_steps=steps),
@@ -134,6 +142,27 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
         comm=CommConfig(init_timeout_seconds=env("QWEN35_COMM_TIMEOUT", 3600)),
         profiler=profiler_config(),
     )
+
+
+def qwen35_gb200_benchmark() -> Trainer.Config:
+    """Throughput benchmark at the GB200 baseline's workload (``nemo-automodel-qwen3.5-35b-a3b-gb200.html``).
+
+    Text model (vision encoder built, never run), random weights, expert capacity 1.0, no MTP, rows of 4096 tokens,
+    global batch 1024 rows (gradient accumulation over the cores), expert parallelism over all cores, full
+    recompute. The baseline forces uniform routing so that step time does not depend on routing; with static
+    capacity the step time never depends on routing (every expert computes ``C`` slots, the all-to-all moves the
+    whole buffer), so the learned router at capacity 1.0 costs exactly what uniform routing costs.
+    ``QWEN35_UNIFORM_ROUTING=1`` (round-robin router) currently fails to compile with recompute (STATUS.md). Reference: 24.0k tokens/s per GB200 GPU (16 GPUs, EP16, 10.9 s/step);
+    compare tokens/s per Trainium2 chip = global batch x 4096 / step time / 16 on a trn2.48xlarge.
+    Every default can be overridden with the usual ``QWEN35_*`` variables.
+    """
+    defaults = dict(QWEN35_PRETRAINED="0", QWEN35_UNIFORM_ROUTING="0", QWEN35_CAPACITY="1.0",
+                    QWEN35_SKIP_VISION="1", QWEN35_SEQ_LEN="4096", QWEN35_GLOBAL_BATCH="1024",
+                    QWEN35_EP=str(world_size()), QWEN35_REMAT="full", QWEN35_REDUCE_DTYPE="bfloat16",
+                    QWEN35_FSDP_RESHARD="always", QWEN35_STEPS="12", QWEN35_WARMUP="2", QWEN35_LOSS_CHUNKS="16")
+    for k, v in defaults.items():
+        os.environ.setdefault(k, v)
+    return text_cpt_recipe()
 
 
 def qwen35_text_cpt() -> Trainer.Config:
