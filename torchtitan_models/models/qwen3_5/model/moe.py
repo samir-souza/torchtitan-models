@@ -8,7 +8,11 @@ weighted by the routing scores (in fp32, as torchtitan's ``combine``) and summed
 ``capacity_factor``: ``C = ceil(T * top_k / E * capacity_factor)``. Assignments past an expert's capacity are
 dropped (their contribution is zero, counted in ``self.last_dropped``). ``capacity_factor=None`` sizes the
 buffer for any routing (``C = T``: an expert takes each token at most once), which is exact but large; with
-forced uniform routing ``capacity_factor=1.0`` is exact. The dropless blockwise NKI kernels (nkilib
+forced uniform routing ``capacity_factor=1.0`` is exact.
+
+Expert parallelism (``ep_group`` set): the capacity is per (source rank, expert), so every rank's buffer has the
+same shape and the token exchange is an equal-split all-to-all (``_experts_ep``) instead of torchtitan's
+variable-size one (which syncs split sizes to the host). The dropless blockwise NKI kernels (nkilib
 ``experimental/moe``) replace this in the performance phase.
 """
 
@@ -37,6 +41,13 @@ def blocked_cumsum(x: torch.Tensor, block: int = 128) -> torch.Tensor:
     return (local + offsets[:, None]).reshape(-1, *x.shape[1:])[:n]
 
 
+def _local(w: torch.Tensor) -> torch.Tensor:
+    """Local shard of an expert weight (a DTensor on the EP mesh when expert parallelism is on)."""
+    from torch.distributed.tensor import DTensor
+
+    return w.to_local() if isinstance(w, DTensor) else w
+
+
 class StaticRoutedExperts(RoutedExperts):
     @dataclass(kw_only=True, slots=True)
     class Config(RoutedExperts.Config):
@@ -47,6 +58,30 @@ class StaticRoutedExperts(RoutedExperts):
         self.capacity_factor = config.capacity_factor
         self.num_experts = config.w13.group_size
         self.last_dropped = 0
+        self.ep_group = None  # set by Qwen35TrnModel.parallelize when expert parallelism is on
+
+    def _experts(self, x_ECD: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
+        gate = torch.einsum("ecd,efd->ecf", x_ECD, w13[:, 0])
+        up = torch.einsum("ecd,efd->ecf", x_ECD, w13[:, 1])
+        return torch.einsum("ecf,edf->ecd", self.activation_fn._activation_fn(gate, up), w2)
+
+    def _experts_ep(self, x_ECD: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
+        """Expert parallelism with static shapes: equal-split all-to-all of the capacity buffer.
+
+        EP shards the experts contiguously (``Shard(0)``: rank ``r`` owns experts ``r * E_l .. (r + 1) * E_l - 1``),
+        so the rank-major ``[E, C, D]`` buffer splits evenly into ``P`` messages of ``[E_l, C, D]``. The owner runs
+        its experts on ``[E_l, P * C, D]`` (every source rank's slots) and the reverse all-to-all returns them.
+        """
+        from torch.distributed._functional_collectives import all_to_all_single_autograd
+
+        e, c, d = x_ECD.shape
+        el = w13.shape[0]
+        p = e // el
+        recv = all_to_all_single_autograd(x_ECD.reshape(e * c, d), None, None, self.ep_group)
+        x_local = recv.view(p, el, c, d).transpose(0, 1).reshape(el, p * c, d)
+        y_local = self._experts(x_local, w13, w2)
+        send = y_local.view(el, p, c, d).transpose(0, 1).reshape(e * c, d)
+        return all_to_all_single_autograd(send, None, None, self.ep_group).view(e, c, d)
 
     def capacity(self, num_tokens: int, top_k: int) -> int:
         if self.capacity_factor is None:
@@ -75,14 +110,14 @@ class StaticRoutedExperts(RoutedExperts):
         remat.recompute_needs_tensor(dest_N)
         if not torch.compiler.is_compiling():
             self.last_dropped = int((dest_N == e * c).sum())
-        w13 = self.w13.weight                                                       # [E, 2, F, D]
+        w13, w2 = _local(self.w13.weight), _local(self.w2.weight)                  # [E_local, 2, F, D], [E_local, D, F]
         x_ND = x_TD[token_N].to(w13.dtype)
         buf = x_TD.new_zeros(e * c + 1, d, dtype=w13.dtype).index_copy(0, dest_N, x_ND)
         x_ECD = buf[:-1].view(e, c, d)
-        gate = torch.einsum("ecd,efd->ecf", x_ECD, w13[:, 0])
-        up = torch.einsum("ecd,efd->ecf", x_ECD, w13[:, 1])
-        h = self.activation_fn._activation_fn(gate, up)
-        y_ECD = torch.einsum("ecf,edf->ecd", h, self.w2.weight)
+        if self.ep_group is None:
+            y_ECD = self._experts(x_ECD, w13, w2)
+        else:
+            y_ECD = self._experts_ep(x_ECD, w13, w2)
         y_ND = torch.cat([y_ECD.reshape(e * c, d), y_ECD.new_zeros(1, d)])[dest_N]
         y_ND = (y_ND * topk_scores_TK.reshape(-1, 1).to(torch.float32)).to(x_TD.dtype)
         return torch.zeros_like(x_TD).index_add(0, token_N, y_ND)

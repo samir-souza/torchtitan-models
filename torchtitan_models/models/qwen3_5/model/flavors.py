@@ -60,10 +60,9 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
                        image_size: int = 448, router_aux_loss: bool = True, compile_mode: str = "blocks",
                        compile_backend: str = "neuron") -> Qwen35TrnModel.Config:
     parallelism = parallelism or ParallelismConfig()
-    for name in ("tensor_parallel_degree", "context_parallel_degree", "pipeline_parallel_degree",
-                 "expert_parallel_degree"):
+    for name in ("tensor_parallel_degree", "context_parallel_degree", "pipeline_parallel_degree"):
         if getattr(parallelism, name, 1) not in (1, -1):
-            raise ValueError(f"data parallelism (FSDP) only for now ({name}={getattr(parallelism, name)})")
+            raise ValueError(f"FSDP + expert parallelism only for now ({name}={getattr(parallelism, name)})")
     cfg = tt_flavors.build_model_config(flavor, parallelism=parallelism, seq_len=seq_len)
     if layers is not None:
         cfg.layers = cfg.layers[:layers]

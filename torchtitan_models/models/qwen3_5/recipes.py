@@ -16,6 +16,7 @@ Environment knobs (defaults in brackets):
   QWEN35_BATCH          rows per rank per micro-batch                    [1]
   QWEN35_GLOBAL_BATCH   rows per step (gradient accumulation if larger)  [rows * world]
   QWEN35_STEPS / QWEN35_LR / QWEN35_WARMUP                               [100 / 1e-5 / 10]
+  QWEN35_EP             expert-parallel degree (static all-to-all; experts shard over the rest by FSDP)  [1]
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
   QWEN35_COMPILE_MODE   none | blocks                                    [blocks]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
@@ -68,7 +69,7 @@ def _optional_int(name: str) -> int | None:
 
 
 def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
-    """Continued pretraining on FineWeb text (FSDP2 over all ranks, data parallelism only)."""
+    """Continued pretraining on FineWeb text (FSDP2 over all ranks; optional expert parallelism)."""
     ckpt = env("QWEN35_CKPT", os.path.join(ASSETS, "hf", "Qwen3.5-35B-A3B-Base"))
     data = env("QWEN35_TEXT_DATA", os.path.join(ASSETS, "data", "fineweb", "sample", "10BT", "*.parquet"))
     seq_len, rows = env("QWEN35_SEQ_LEN", 4096), env("QWEN35_BATCH", 1)
@@ -77,6 +78,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
     save_every = env("QWEN35_SAVE_EVERY", 0)
     pretrained = env("QWEN35_PRETRAINED", True)
     parallelism = ParallelismConfig(data_parallel_replicate_degree=1, data_parallel_shard_degree=-1,
+                                    expert_parallel_degree=env("QWEN35_EP", 1),
                                     fsdp_reshard_after_forward=env("QWEN35_FSDP_RESHARD", "default"))
     remat = env("QWEN35_REMAT", "none")
     if remat not in ("none", "full"):

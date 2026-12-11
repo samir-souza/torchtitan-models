@@ -3,7 +3,8 @@
 * ``parallelize``: ``torch.compile(backend="neuron")`` per decoder layer and per vision block
   (``compile_mode="blocks"``; activation remat is traced inside each compiled block), then FSDP2 written out for
   torch 2.14 (torchtitan's ``apply_fsdp_to_decoder`` needs torch >= 2.15): the vision encoder as one unit (torchtitan's multimodal policy), one unit per decoder
-  layer (stacked expert / gate-up weights shard their leading dims), embeddings, final norm + head, root.
+  layer (stacked expert / gate-up weights shard their leading dims; with expert parallelism the routed experts
+  shard over the expert-data-parallel mesh, as torchtitan), embeddings, final norm + head, root.
 * ``preprocess_inputs``: one document stream per row of ``max_context_length`` tokens (Megatron-style packing,
   as the GB200 baseline: documents concatenated, positions ``0 .. S-1`` per row, no reset inside a row), unless
   the batch carries multimodal ``mrope_positions``; image tokens take the vision embeddings through static gather
@@ -31,7 +32,25 @@ from torchtitan.models.common.multimodal import (
 )
 from torchtitan.models.qwen3_5.model import Qwen35Model
 
+from .moe import StaticRoutedExperts
+
 COMPILE_MODES = ("none", "blocks")
+
+
+def _annotate_replicated(model: torch.nn.Module, parallelism_context: ParallelismContext) -> None:
+    """torchtitan's ``annotate_replicated_parameters`` except the routed experts under expert parallelism (already
+    typed per-rank on the EP mesh by ``_parallelize``)."""
+    import spmd_types as spmd
+
+    from torchtitan.distributed.spmd_types import set_current_spmd_mesh
+
+    skip = set()
+    if parallelism_context.ep_enabled:
+        skip = {id(p) for m in model.modules() if isinstance(m, StaticRoutedExperts) for p in m.parameters()}
+    with set_current_spmd_mesh(parallelism_context.spmd_dense_mesh()):
+        for param in model.parameters():
+            if id(param) not in skip:
+                spmd.assert_type(param, spmd.R)
 
 
 class Qwen35TrnModel(Qwen35Model):
@@ -61,6 +80,11 @@ class Qwen35TrnModel(Qwen35Model):
                 blocks += list(self.vision_encoder.layers.values())
             for block in blocks:
                 block.compile(backend=self.config.compile_backend, dynamic=False)
+        if parallelism_context.ep_enabled:  # resolved once here: no mesh lookups inside the compiled blocks
+            ep_group = parallelism_context.get_mesh("ep").get_group()
+            for m in self.modules():
+                if isinstance(m, StaticRoutedExperts):
+                    m.ep_group = ep_group
         return super().parallelize(parallelism_context=parallelism_context, training=training,
                                    parallelism=parallelism, local_compile_regions=local_compile_regions,
                                    activation_remat=activation_remat, dump_folder=dump_folder)
@@ -68,14 +92,16 @@ class Qwen35TrnModel(Qwen35Model):
     def _apply_fsdp(self, *, parallelism_context: ParallelismContext, training: TrainingConfig,
                     parallelism: ParallelismConfig) -> None:
         from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
+        from torch.distributed.fsdp._fully_shard._fsdp_common import ShardPlacementResult
+        from torch.distributed.tensor import Shard
 
         from torchtitan.distributed.fsdp import (
             disable_fsdp_gradient_division,
             get_fsdp_reshard_after_forward_policy,
             linear_param_shard_placements,
             resolve_fsdp_mesh,
+            resolve_sparse_fsdp_mesh,
         )
-        from torchtitan.distributed.spmd_types import annotate_replicated_parameters
 
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         cfg: dict[str, Any] = {
@@ -89,11 +115,38 @@ class Qwen35TrnModel(Qwen35Model):
             cfg["dp_mesh_dims"] = dp_mesh_dims
         if training.enable_cpu_offload:
             cfg["offload_policy"] = CPUOffloadPolicy()
-        annotate_replicated_parameters(self, parallelism_context)
+        _annotate_replicated(self, parallelism_context)
         if self.vision_encoder is not None:
             fully_shard(self.vision_encoder, **cfg)
+        expert_mesh_info = None
+        if parallelism_context.ep_enabled:  # routed experts shard over the expert-data-parallel mesh
+            from torch.distributed.fsdp._fully_shard._fsdp_init import _get_mesh_info
+
+            edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
+            expert_mesh_info, dense_mesh_info = _get_mesh_info(edp_mesh, edp_mesh_dims), _get_mesh_info(dp_mesh,
+                                                                                                         dp_mesh_dims)
         for layer in self.layers.values():
-            fully_shard(layer, **cfg, shard_placement_fn=linear_param_shard_placements(layer).get)
+            stacked = linear_param_shard_placements(layer)
+            routed = layer.feed_forward.routed_experts
+            experts = {id(p) for p in routed.parameters()}
+            if expert_mesh_info is None:
+                # torchtitan's policy: routed experts shard the expert dim (``Shard(0)``) while the FSDP degree does
+                # not exceed the expert count. (Sharding the stacked gate / up weight on its row dim instead, as the
+                # generic stacked-Linear placement does, also breaks the HF load of the fused ``gate_up_proj``: the
+                # up half is read from the wrong offset.)
+                if dp_mesh.size() > routed.num_experts:
+                    raise NotImplementedError(f"FSDP degree {dp_mesh.size()} > {routed.num_experts} experts: use "
+                                              "expert parallelism")
+                stacked = {**stacked, **{p: Shard(0) for p in routed.parameters()}}
+                fully_shard(layer, **cfg, shard_placement_fn=stacked.get)
+                continue
+
+            def placement(param, stacked=stacked, experts=experts):
+                if id(param) in experts:
+                    return ShardPlacementResult(placement=Shard(0), mesh_info=expert_mesh_info)
+                return ShardPlacementResult(placement=stacked.get(param, Shard(0)), mesh_info=dense_mesh_info)
+
+            fully_shard(layer, **cfg, shard_placement_fn=placement)
         fully_shard(self.tok_embeddings, **cfg)
         # own unit: the chunked loss applies lm_head after the model's forward (torchtitan's decoder policy)
         fully_shard([self.norm, self.lm_head], **{**cfg, "reshard_after_forward": parallelism.fsdp_reshard_after_forward == "always"})

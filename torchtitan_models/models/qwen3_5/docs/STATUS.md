@@ -61,15 +61,32 @@ error; it also let batch rows influence each other through rounding amplificatio
 indexing chunk ``i`` of the stacked chunk tensors inside the GDN loop made the compiled backward hold a full-size
 gradient per iteration (34.8 GB needed at 4096 tokens); ``unbind`` once keeps it linear.
 
-## Training (minified, FSDP2 over 32 cores, real weights, FineWeb)
+## Training (minified, 32 cores, real weights, FineWeb)
 
-``tests/recipes.py::qwen35_minified_text``, rows of 2048 tokens, 1 row per core, full activation recompute, bf16
-gradient reduce, reshard after forward: 20 steps, loss 10.98 -> 7.41 (the truncated 4-layer model starts far from
-a language model), grad norm 102 -> 9.2, 622 tokens/s per core (3.3 s/step), peak HBM 16-20 GiB of 24.
+``tests/recipes.py::qwen35_minified_text``, rows of 2048 tokens, 1 row per core, full activation recompute
+(GDN input projections kept), bf16 gradient reduce, reshard after forward, compiled blocks, 10 steps:
+
+| parallelism | loss step 1 -> 10 | grad norm 1 -> 10 | tokens/s per core | peak HBM |
+|---|---|---|---:|---:|
+| FSDP2 only | 10.74404 -> 8.29660 | 70.58 -> 21.53 | 745 | 13.9 GiB |
+| FSDP2 + EP 32 (``QWEN35_EP=32``) | 10.74426 -> 8.29681 | 70.59 -> 21.54 | 1240 | 8.6 GiB |
+
+The two agree to ~2e-5 at every step. Expert parallelism: ``StaticRoutedExperts._experts_ep`` (equal-split
+all-to-all of the fixed-capacity buffer; exact vs the unsharded experts on CPU, ``tests/test_ep.py``, and in the
+training forward on Neuron), torchtitan's EP weight placement and its FSDP policy (experts on the
+expert-data-parallel mesh).
+
+Loading bug found on the way (fixed): ``_apply_fsdp`` sharded the routed experts' stacked gate / up weight
+``[E, 2, F, D]`` on its row dim (the generic stacked-Linear placement) instead of torchtitan's ``Shard(0)`` over
+experts; with that layout torchtitan's HF load reads the up half of the fused ``gate_up_proj`` from the wrong offset
+(rows ``64 .. 575`` instead of ``512 .. 1023`` on 8 ranks). The CPU parity tests use the single-process loader, so
+they could not see it; every FSDP-only multi-rank run before the fix trained with wrong up projections (earlier
+figures in this document from such runs are superseded by the table above). ``tests/check_distributed_load.py``
+compares every parameter after the distributed load with the single-process loader (all 153 exact after the fix).
 
 ### Activation recompute on Neuron (``QWEN35_REMAT=full``)
 
-That run's step time is not a compiled number: under torchtitan's activation remat, dynamo fell back to eager for
+The first recompute runs were not compiled: under torchtitan's activation remat, dynamo fell back to eager for
 every decoder layer. Three Neuron-specific fixes make the recompute run inside each compiled block:
 
 1. dynamo refused the SPMD mesh-stack push / pop inside the checkpoint HOP (it is balanced; not replaying it is
@@ -97,14 +114,13 @@ torch_remat's dispatch mode.)
 | MoE alone | 68 ms | 2.4e-2 / 3.1e-2 / 4.7e-2 |
 | vision block | 6.9 ms | 4.9e-3 / 7.7e-3 / 1.6e-2 |
 
-With these, the same minified run (8 steps, profiled): loss 10.98 -> 8.43 (matches the eager run to 3-4 digits),
-720 tokens/s per core (2.85 s/step; eager 622), peak 15.8 GiB. The compiled blocks are now a small part of the
+With these (FSDP only, before the loading fix): 720 tokens/s per core (2.85 s/step; eager 622), peak 15.8 GiB. The compiled blocks are now a small part of the
 step (rank 0, profiled step: compiled forward 0.58 s, compiled backward with recompute 1.16 s). Device time is
 FSDP2 moving the stacked expert weights (``[256, 2, 512, 2048]`` + ``[256, 2048, 512]``, 1.6 GB bf16 per layer):
 ``aten::cat`` 6.8 s (torch-neuronx's ``reduce_scatter_single`` and the all-gather copy-out concatenate), all-gather
 4.5 s, ``constant_pad_nd`` / ``chunk_cat`` / ``split_with_sizes_copy`` 3.3 s; with remat and reshard-after-forward
 every layer's experts are gathered twice per step. Expert parallelism removes this traffic (each rank keeps its
-experts; only tokens move).
+experts; only tokens move): 1.66x (table above).
 
 At 4096 tokens the same setup fits step 1 (16.3 GiB) but runs out of memory at step 2 once Adam state exists.
 FSDP2 alone holds, per decoder layer, the gathered experts (1.7 GB bf16), their gradients and the reduce copy,
