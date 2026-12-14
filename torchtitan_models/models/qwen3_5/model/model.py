@@ -5,8 +5,8 @@
   torch 2.14 (torchtitan's ``apply_fsdp_to_decoder`` needs torch >= 2.15): the vision encoder as one unit (torchtitan's multimodal policy), one unit per decoder
   layer (stacked expert / gate-up weights shard their leading dims; with expert parallelism the routed experts
   shard over the expert-data-parallel mesh, as torchtitan), embeddings, final norm + head, root.
-* ``preprocess_inputs``: one document stream per row of ``max_context_length`` tokens (Megatron-style packing,
-  as the GB200 baseline: documents concatenated, positions ``0 .. S-1`` per row, no reset inside a row), unless
+* ``preprocess_inputs``: one document stream per row of ``max_context_length`` tokens (Megatron-style packing:
+  documents concatenated, positions ``0 .. S-1`` per row, no reset inside a row), unless
   the batch carries multimodal ``mrope_positions``; image tokens take the vision embeddings through static gather
   indices (``build_vision_bank_indices``) instead of host-synchronizing span lookups.
 * ``_prepare_multimodal_embeds``: images only; the dummy video pass (an extra vision-encoder run per step that
@@ -58,9 +58,6 @@ class Qwen35TrnModel(Qwen35Model):
     class Config(Qwen35Model.Config):
         compile_mode: str = "blocks"
         compile_backend: str = "neuron"
-        skip_vision_text_only: bool = False
-        """Text-only batches skip the vision encoder entirely (no zero-weight dummy pass): its parameters get no
-        gradient. For text-only benchmarks matching a setup whose vision tower is built but never run."""
 
     def parallelize(self, *, parallelism_context: ParallelismContext, training: TrainingConfig,
                     parallelism: ParallelismConfig, local_compile_regions: list[str],
@@ -175,8 +172,6 @@ class Qwen35TrnModel(Qwen35Model):
         del pixel_values_videos, grid_thw_videos, video_vision_bank_indices_T
         embeds = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
         if self.vision_encoder is None:
-            return embeds
-        if (pixel_values is None or grid_thw is None) and self.config.skip_vision_text_only:
             return embeds
         if pixel_values is None or grid_thw is None:  # text-only batch: keep the vision parameters in the graph
             g = self.vision_encoder.spatial_merge_size

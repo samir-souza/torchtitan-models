@@ -40,12 +40,12 @@ CONFIGS = {"cpu-fp32": ("cpu", torch.float32, False), "neuron-eager-bf16": ("neu
            "neuron-compiled-fp32": ("neuron", torch.float32, True)}
 
 
-def build(seq_len: int, ckpt: str, capacity_factor: float | None = None, uniform_routing: bool = False):
+def build(seq_len: int, ckpt: str, capacity_factor: float | None = None):
     from torchtitan_models.models.qwen3_5.model import build_model_config
     from torchtitan_models.models.qwen3_5.model.weights import load_pretrained
 
     cfg = build_model_config("35B-A3B", seq_len=seq_len, layers=4, vision_layers=4, capacity_factor=capacity_factor,
-                             router_aux_loss=False, uniform_routing=uniform_routing)
+                             router_aux_loss=False)
     with torch.device("meta"):
         m = cfg.build()
     m.to_empty(device="cpu")
@@ -147,14 +147,13 @@ def main() -> None:
     p.add_argument("--iters", type=int, default=3)
     p.add_argument("--no-image", action="store_true")
     p.add_argument("--remat", action="store_true", help="wrap the block in full activation recompute (torch_remat, as training)")
-    p.add_argument("--uniform", action="store_true", help="forced uniform routing (round-robin router)")
     p.add_argument("--remat-save", default="", help="comma-separated remat regions to save (block-relative globs)")
     p.add_argument("--capacity", type=float, default=0.0, help="expert capacity factor (0 = dropless, for numerics)")
     p.add_argument("--ckpt", default=os.path.join(ASSETS, "hf", "Qwen3.5-35B-A3B-Base"))
     p.add_argument("--out", default=os.path.join(OUTPUTS, "qwen35_battery"))
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    m = build(a.seq_len, a.ckpt, a.capacity or None, a.uniform)
+    m = build(a.seq_len, a.ckpt, a.capacity or None)
     caps = capture(m, a.seq_len, not a.no_image, os.path.join(OUTPUTS, "fixtures", "qwen3_5"))
     mods = dict(m.named_modules())
     report = {}

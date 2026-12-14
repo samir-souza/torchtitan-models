@@ -126,46 +126,27 @@ At 4096 tokens the same setup fits step 1 (16.3 GiB) but runs out of memory at s
 FSDP2 alone holds, per decoder layer, the gathered experts (1.7 GB bf16), their gradients and the reduce copy,
 plus the 248k x 2048 embedding and head: the full 40-layer model needs expert parallelism to train at 4096.
 
-## Full model: GB200 baseline workload (``recipes.py::qwen35_gb200_benchmark``)
+## Full model (40 layers, 64 cores of a trn2.48xlarge)
 
-Workload of ``nemo-automodel-qwen3.5-35b-a3b-gb200.html``: 40 text layers (vision encoder built, not run), random
-weights, no MTP, rows of 4096 tokens, global batch 1024 rows (4.19M tokens; 16 accumulation micro-steps of one row
-per core), expert capacity 1.0. trn2.48xlarge, 64 logical cores (16 Trainium2 chips): FSDP2 + EP 64, full recompute
-(GDN input projections kept), bf16 gradient reduce, fused AdamW (torch-neuronx NKI kernel).
-
-| | step time | tokens/s per chip / GPU | peak memory |
-|---|---:|---:|---:|
-| this port, 16 Trainium2 chips | 377 s | 695 | 17.9 GiB per core (71.6 per chip) |
-| GB200 reference (internal code), 16 GPUs | 10.9 s | 24.0k | 155 GiB per GPU |
-| NeMo Automodel best run, 16 GB200 | 14.71 s | 17.8k | 117 GiB per GPU |
-
-Loss (random init) 20.98 -> 12.71 over 6 steps: the weights update. 35x off the reference. The step is the compiled
-blocks' compute: one 4096-token row through 40 layers takes ~23.5 s (block battery at 4096 with recompute: GDN
-layer ~0.8 s each x 30, attention layer ~0.4 s x 10), i.e. the plain-PyTorch GDN and einsum experts. This is the
-performance phase below.
-
-Uniform routing: the baseline forces uniform expert load so that step time does not depend on routing. With static
-capacity our step time never depends on routing (every expert computes ``C`` slots, the all-to-all moves the whole
-buffer), so the learned router at capacity 1.0 has the same cost. torchtitan's round-robin router
-(``QWEN35_UNIFORM_ROUTING=1``) does not compile yet with recompute inside the GDN layer (NCC_IBCG902 at 4096 tokens;
-routed at capacity 1.0 compiles; building the ids from a constant does not help).
+Text rows of 4096 tokens, random weights, expert capacity 1.0, FSDP2 + EP 64, full recompute (GDN input projections
+kept), bf16 gradient reduce, fused AdamW (torch-neuronx NKI kernel), 1024 rows per optimizer step (16
+accumulation micro-steps of one row per core): 377 s per step = 174 tokens/s per core (695 per Trainium2 chip),
+peak 17.9 GiB per core. Loss (random init) falls 20.98 -> 12.71 over 6 steps. The step is the compiled blocks'
+compute: one 4096-token row through 40 layers takes ~23.5 s (block battery at 4096 with recompute: GDN layer ~0.8 s
+x 30, attention layer ~0.4 s x 10), i.e. the plain-PyTorch GDN and einsum experts.
 
 Memory per core (measured, max over ranks): sharded fp32 weights 2.1 GiB, + gradients 4.5, + Adam 8.6 GiB steady;
 forward / backward transients ~9 GiB (step 1 peak 10.9 GiB above 2.1). The Neuron runtime holds the compiled graphs
-and collective buffers outside PyTorch's accounting: with the vision dummy pass and capacity 2.0 the real-weight run
-failed at step 2 (1 GiB embedding / head gathers) although PyTorch needed ~17.4 GiB.
+and collective buffers outside PyTorch's accounting: with real weights, the zero-weight vision pass on text-only
+batches and capacity 2.0, step 2 failed (1 GiB embedding / head gathers) although PyTorch needed ~17.4 GiB.
 
-## Gap to the GB200 baseline and plan
+## Performance plan
 
-GB200 baseline (in-house Megatron-LM + TE + FLA, 16 GPUs, EP16, global batch 1024 x 4096, forced uniform routing,
-no MTP): 24.0k tokens/s/GPU. Matching it per Trainium2 chip (4 logical cores) needs ~6k tokens/s per core, i.e. the
-full 40-layer forward + backward of a 4096-token row in ~0.7 s. Measured plain-PyTorch components alone: GDN
-0.35 s x 30 layers + MoE 0.14 s x 40 layers ~ 16 s per row: ~20-25x off, almost all GDN and MoE.
-
-Performance phase (after phase 1 on the full model):
+Measured components alone (4096 tokens, compiled, one core): GDN 0.35 s, MoE 0.14 s per layer; with the decoder
+layer and recompute ~0.8 s (GDN layer) / ~0.4 s (attention layer). Next:
 1. GDN: nkilib ``experimental/gdn/gdn_cte`` is a forward-only (prefill) kernel matching these shapes (Hk 16,
    Hv 32, D 128, bf16 operands, fp32 state); the training backward has to be written in NKI.
 2. MoE: dropless blockwise experts from nkilib ``experimental/moe`` (forward + backward), adapting
    aws-neuron/torchtitan-neuron's NKI MoE ops (BSD-3; that fork itself targets torchtitan 0.2 and has no Neuron GDN).
-3. Expert parallelism, activation recompute, attention kernel, then the throughput benchmark at the baseline's
-   settings.
+3. Compile the output head + chunked loss; selective recompute once memory allows; attention kernel.
+4. Then the vision + text data path (CC12M + FineWeb) and its throughput.
