@@ -18,10 +18,12 @@ Environment knobs (defaults in brackets):
   QWEN35_STEPS / QWEN35_LR / QWEN35_WARMUP                               [100 / 1e-5 / 10]
   QWEN35_EP             expert-parallel degree (static all-to-all; experts shard over the rest by FSDP)  [1]
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
+  QWEN35_GDN_KERNEL     pytorch (chunked rule) | nki (nkilib gdn_cte forward)  [pytorch]
   QWEN35_COMPILE_MODE   none | blocks                                    [blocks]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
   QWEN35_REMAT          none | full (recompute each block in backward, saving ``QWEN35_REMAT_SAVE``)  [none]
-  QWEN35_REMAT_SAVE     comma-separated remat regions kept under ``full`` (block-relative globs)  [attention.in_proj_*]
+  QWEN35_REMAT_SAVE     comma-separated remat regions kept under ``full`` (block-relative globs), or none
+                        [attention.in_proj_* with the pytorch GDN kernel, none with nki]
   QWEN35_REDUCE_DTYPE   FSDP gradient reduce dtype                       [float32]
   QWEN35_FSDP_RESHARD   default | always | never                         [default]
   QWEN35_PRETRAINED     1 = load the checkpoint (truncated to the kept layers)  [1]
@@ -58,10 +60,10 @@ from torchtitan_models.models.qwen3_5.model import build_model_config  # noqa: E
 from torchtitan_models.paths import ASSETS  # noqa: E402
 
 
-# Saved under full recompute: the GDN input projections. Recomputing them together with the GDN core inside the
-# compiled backward gives wrong gradients on Neuron (and a neuronx-cc internal error at 2048 tokens; docs/STATUS.md).
-# Cost: ~12k values per token per GDN layer (q, k, v, z, a, b).
-REMAT_SAVE_DEFAULT = "attention.in_proj_*"
+# Saved under full recompute with the PyTorch GDN kernel: its input projections. Recomputing them together with the
+# plain-PyTorch GDN core inside the compiled backward gives wrong gradients on Neuron (and a neuronx-cc internal
+# error at 2048 tokens; docs/STATUS.md). Cost ~12k values per token per GDN layer. The NKI kernel needs nothing kept.
+REMAT_SAVE_DEFAULT = {"pytorch": "attention.in_proj_*", "nki": "none"}
 
 
 def _optional_int(name: str) -> int | None:
@@ -85,11 +87,15 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
     if adam not in ("fused", "foreach", "single"):
         raise ValueError(f"QWEN35_ADAM must be fused, foreach or single, got {adam!r}")
     remat = env("QWEN35_REMAT", "none")
+    gdn_kernel = env("QWEN35_GDN_KERNEL", "pytorch")
+    save = env("QWEN35_REMAT_SAVE", REMAT_SAVE_DEFAULT.get(gdn_kernel, "none"))
+    remat_save = [] if save == "none" else [r for r in save.split(",") if r]
     if remat not in ("none", "full"):
         raise ValueError(f"QWEN35_REMAT must be none or full, got {remat!r}")
     model = build_model_config(flavor, seq_len=seq_len, parallelism=parallelism,
                                layers=_optional_int("QWEN35_LAYERS"), vision_layers=_optional_int("QWEN35_VISION_LAYERS"),
                                capacity_factor=env("QWEN35_CAPACITY", 2.0),
+                               gdn_kernel=gdn_kernel,
                                compile_mode=env("QWEN35_COMPILE_MODE", "blocks"))
     checkpointer = None
     if pretrained or save_every > 0:
@@ -127,9 +133,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
         metrics=TrackioMetricsProcessor.Config(
             log_freq=env("QWEN35_LOG_FREQ", 1), enable_tensorboard=True, enable_trackio=env("QWEN35_TRACKIO", False),
             trackio_project="qwen3.5", trackio_run_name=env("QWEN35_TRACKIO_RUN", "") or None),
-        activation_remat=(ActivationRematConfig(save_regions=[r for r in env("QWEN35_REMAT_SAVE", REMAT_SAVE_DEFAULT)
-                                                               .split(",") if r])
-                          if remat == "full" else None),
+        activation_remat=(ActivationRematConfig(save_regions=remat_save) if remat == "full" else None),
         checkpointer=checkpointer,
         validator=None,
         debug=DebugConfig(seed=env("QWEN35_SEED", 0)),

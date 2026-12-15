@@ -140,12 +140,30 @@ forward / backward transients ~9 GiB (step 1 peak 10.9 GiB above 2.1). The Neuro
 and collective buffers outside PyTorch's accounting: with real weights, the zero-weight vision pass on text-only
 batches and capacity 2.0, step 2 failed (1 GiB embedding / head gathers) although PyTorch needed ~17.4 GiB.
 
+## NKI GDN kernels (``QWEN35_GDN_KERNEL=nki``)
+
+``model/gdn_nki.py``: the GDN core as a torch custom op (``qwen35::gdn_cte_fwd``, torch-neuronx ``nki_op``).
+- **Forward:** nkilib ``experimental/gdn/gdn_cte`` (Schur, 128-token chunks, bf16 operands, fp32 state, native
+  GQA). Same result as the PyTorch rule at the bf16 floor (4.4e-3); 4.1 ms device time per 4096-token row
+  (32 value heads), against ~105 ms for the compiled PyTorch chunked forward.
+- **Backward:** the NKI kernel ``model/nki_gdn_bwd.py::gdn_bwd`` (8.6 ms device time, 9.2 ms per call). It
+  implements ``model/gdn_bwd.py``, an explicit chunked backward that matches autograd to ~1e-6
+  (``test_kernels.py``): a forward sweep keeps each chunk's start state on chip, then a reverse sweep carries
+  ``dS``. Error vs that oracle: 2.4-2.9e-3 for dq, dk, dv, dg, dbeta.
+- **Masks:** both kernels' fp32 mask planes are module buffers, kept fp32 through the model's bf16 cast and passed
+  into the op. A tensor cached during AOTAutograd's fake-tensor tracing would leak into the next compilation.
+- **CPU:** falls back to the PyTorch rule, which keeps the HF parity tests valid.
+
+GDN decoder layer, one core, 4096 tokens, forward + backward with full recompute: 250 ms (PyTorch GDN: 520 ms),
+gradients at the bf16 floor. No input projections need to be kept under recompute any more (the PyTorch GDN's
+workaround), which frees ~3 GB per core. Full model, 64 cores, 1024 x 4096 tokens per step, random weights:
+154.6 s per step (PyTorch GDN: 274 s), identical loss curve (to 3e-4), peak 13.6 GiB per core (was 17.5).
+
 ## Performance plan
 
 Measured components alone (4096 tokens, compiled, one core): GDN 0.35 s, MoE 0.14 s per layer; with the decoder
 layer and recompute ~0.8 s (GDN layer) / ~0.4 s (attention layer). Next:
-1. GDN: nkilib ``experimental/gdn/gdn_cte`` is a forward-only (prefill) kernel matching these shapes (Hk 16,
-   Hv 32, D 128, bf16 operands, fp32 state); the training backward has to be written in NKI.
+1. GDN: done (above).
 2. MoE: dropless blockwise experts from nkilib ``experimental/moe`` (forward + backward), adapting
    aws-neuron/torchtitan-neuron's NKI MoE ops (BSD-3; that fork itself targets torchtitan 0.2 and has no Neuron GDN).
 3. Compile the output head + chunked loss; selective recompute once memory allows; attention kernel.

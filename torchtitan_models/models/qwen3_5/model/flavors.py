@@ -27,6 +27,7 @@ from torchtitan.models.common.vision_encoder import VisionAttention
 from torchtitan.models.qwen3_5 import flavors as tt_flavors
 
 from torchtitan_models.models.qwen3_5.model.gdn import ChunkGDNKernel, RowInnerGDN
+from torchtitan_models.models.qwen3_5.model.gdn_nki import NkiGDNKernel
 from torchtitan_models.models.qwen3_5.model.model import Qwen35TrnModel
 from torchtitan_models.models.qwen3_5.model.moe import StaticRoutedExperts
 from torchtitan_models.models.qwen3_5.model.vision import ImageSDPA, RowVisionEncoder
@@ -58,7 +59,7 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
                        layers: int | None = None, vision_layers: int | None = None,
                        capacity_factor: float | None = 2.0, gdn_chunk: int = 64,
                        image_size: int = 448, router_aux_loss: bool = True, compile_mode: str = "blocks",
-                       compile_backend: str = "neuron") -> Qwen35TrnModel.Config:
+                       compile_backend: str = "neuron", gdn_kernel: str = "pytorch") -> Qwen35TrnModel.Config:
     parallelism = parallelism or ParallelismConfig()
     for name in ("tensor_parallel_degree", "context_parallel_degree", "pipeline_parallel_degree"):
         if getattr(parallelism, name, 1) not in (1, -1):
@@ -69,9 +70,13 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
     if vision_layers is not None and cfg.vision_encoder is not None:
         cfg.vision_encoder.num_layers = vision_layers
 
+    kernels = {"pytorch": ChunkGDNKernel, "nki": NkiGDNKernel}
+    if gdn_kernel not in kernels:
+        raise ValueError(f"gdn_kernel must be one of {sorted(kernels)}, got {gdn_kernel!r}")
+    kernel_cls = kernels[gdn_kernel]
     n_gdn = _replace_all(cfg, InnerGDN.Config, lambda old: RowInnerGDN.Config(
-        **{**_fields(old), "kernel": ChunkGDNKernel.Config(seq_len=seq_len, chunk_size=gdn_chunk,
-                                                           **_fields(old.kernel))}, seq_len=seq_len))
+        **{**_fields(old), "kernel": kernel_cls.Config(seq_len=seq_len, chunk_size=gdn_chunk,
+                                                       **_fields(old.kernel))}, seq_len=seq_len))
     n_exp = _replace_all(cfg, RoutedExperts.Config, lambda old: StaticRoutedExperts.Config(
         **_fields(old), capacity_factor=capacity_factor))
     text_attn = [layer.attention for layer in cfg.layers if hasattr(layer.attention, "inner_attention")

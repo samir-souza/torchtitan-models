@@ -113,3 +113,29 @@ def test_image_sdpa_is_per_image():
     both, first = attn(q, k, v), attn(q[:16], k[:16], v[:16])
     torch.testing.assert_close(both[:16], first)
     assert attn(q[:4], k[:4], v[:4]).shape == (4, 2, 8)  # text-only batches: one small dummy image
+
+
+def test_explicit_gdn_backward_matches_autograd():
+    """The NKI backward's specification (``gdn_bwd``) vs autograd of the reference forward: GQA, 2 chunks."""
+    import torch.nn.functional as F
+
+    from torchtitan_models.models.qwen3_5.model import gdn_bwd
+    from torchtitan_models.models.qwen3_5.model.gdn import l2norm
+    from torchtitan_models.models.qwen3_5.model.gdn_nki import reference_fwd
+
+    gen = torch.Generator().manual_seed(0)
+    b, hk, hv, s, d = 1, 2, 4, 256, 32
+    scale = d ** -0.5
+    q = l2norm(torch.randn(b, hk, s, d, generator=gen)).requires_grad_()
+    k = l2norm(torch.randn(b, hk, s, d, generator=gen)).requires_grad_()
+    v = torch.randn(b, hv, s, d, generator=gen).requires_grad_()
+    g = (-F.softplus(torch.randn(b, hv, s, generator=gen)) * 0.3 - 0.01).requires_grad_()
+    beta = torch.sigmoid(torch.randn(b, hv, s, generator=gen)).requires_grad_()
+    out = reference_fwd(q, k, v, g, beta, scale)
+    out_c, _ = gdn_bwd.chunk_states(q.detach(), k.detach(), v.detach(), g.detach(), beta.detach(), scale)
+    torch.testing.assert_close(out_c, out.detach(), rtol=1e-5, atol=1e-5)
+    up = torch.randn(out.shape, generator=gen)
+    want = torch.autograd.grad((out * up).sum(), (q, k, v, g, beta))
+    got = gdn_bwd.gdn_backward(q.detach(), k.detach(), v.detach(), g.detach(), beta.detach(), scale, up)
+    for name, a, w in zip(("dq", "dk", "dv", "dg", "dbeta"), got, want):
+        assert float((a - w).norm() / w.norm()) < 1e-5, name
