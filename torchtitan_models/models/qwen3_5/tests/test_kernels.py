@@ -105,6 +105,31 @@ def test_static_experts_drop_past_capacity():
     torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("routing", ["random", "overflow"])
+def test_slot_dispatch_matches_default_path(routing):
+    """The NKI-kernel dispatch / combine composition (``dispatch_kernel="nki"``; on CPU its ops run the torch
+    references) gives the default path's output and gradients, including dropped assignments."""
+    mod = _experts(capacity_factor=1.0)
+    t = 64
+    if routing == "random":
+        ids = torch.stack([torch.randperm(8)[:2] for _ in range(t)])
+    else:  # every token picks expert 0: 48 of its 64 assignments overflow C = 16
+        ids = torch.stack([torch.zeros(t, dtype=torch.long), torch.arange(t) % 7 + 1], 1)
+    x0, s0 = torch.randn(t, 16), torch.rand(t, 2)
+    grads = []
+    for path in ("default", "slots"):
+        x, s = x0.clone().requires_grad_(), s0.clone().requires_grad_()
+        mod.zero_grad()
+        if path == "default":
+            out = mod(x, s, ids, torch.bincount(ids.flatten(), minlength=8))
+        else:
+            out = mod._forward_nki_dispatch(x, s, ids)
+        (out * torch.linspace(-1, 1, 16)).sum().backward()
+        grads.append((out.detach(), x.grad, s.grad, mod.w13.weight.grad.clone(), mod.w2.weight.grad.clone()))
+    for a, b in zip(*grads):
+        torch.testing.assert_close(b, a, rtol=1e-5, atol=1e-5)
+
+
 def test_image_sdpa_is_per_image():
     from torchtitan_models.models.qwen3_5.model.vision import ImageSDPA
 

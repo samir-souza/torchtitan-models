@@ -174,6 +174,24 @@ workaround), which frees ~3 GB per core. Full model, 64 cores, 1024 x 4096 token
   - peak 18.8 GiB per core.
 - **Local batch:** two rows per core don't fit (the 1 GB embedding / head gathers fail).
 
+## NKI MoE dispatch / combine (``QWEN35_MOE_DISPATCH=nki``)
+
+``model/nki_moe_dispatch.py``: the static-capacity dispatch and combine as row gathers through slot maps built once
+per micro-step (``StaticRoutedExperts._slot_maps``: ``slot_TK`` [T, K] slot per assignment, ``slot_token`` [E * C]
+token per slot; a retained remat region, not recomputed). Four torch-neuronx ``nki_op`` kernels: dispatch
+(gather rows by ``slot_token``), combine (weighted sum of K gathered rows per token, fp32 accumulation on the PE /
+ScalarE / VectorE), and their backward (scaled row gather, per-assignment dot products). The CPU fallback is the
+torch reference of each op (``tests/test_kernels.py::test_slot_dispatch_matches_default_path``).
+- **MoE half of a GDN layer**, one core, 4096 tokens, compiled, forward + backward with recompute: 28.4 ms
+  (default one-hot / matmul path: 74 ms); with ``QWEN35_MOE_KERNEL=nki`` (NKI expert MLP) 24.2 ms. Output 5.4e-3,
+  gradients 5.8-6.5e-3 vs CPU fp32 (the default path's bf16 floor).
+- **Found on the way:** the combine kernel seeded its PSUM accumulator from ScalarE (``w0 * g0``) and accumulated
+  matmuls onto it. On a PSUM bank's first use after other kernels that loses part of the seed (k = 0 weight ~0.5x
+  on the first two 128-token tiles per program, 5e-2 block error, only inside the model; the kernel alone and every
+  later call were exact). The PE accumulation now always starts PSUM (``accumulate=False``); ScalarE seeding is
+  only allowed for the SBUF accumulator (``n_pe=0``), and asserted.
+- **Full model**, 64 cores, one 64-row micro-step: 5.8 s (was 6.8 s), the same losses (4e-5), peak 19.2 GiB.
+
 ## Performance plan
 
 Measured components alone (4096 tokens, compiled, one core): GDN 0.35 s, MoE 0.14 s per layer; with the decoder

@@ -17,6 +17,10 @@ Environment knobs (defaults in brackets):
   QWEN35_GLOBAL_BATCH   rows per step (gradient accumulation if larger)  [rows * world]
   QWEN35_STEPS / QWEN35_LR / QWEN35_WARMUP                               [100 / 1e-5 / 10]
   QWEN35_EP             expert-parallel degree (static all-to-all; experts shard over the rest by FSDP)  [1]
+  QWEN35_EP_RANKS_PER_TOKEN  EP: send a token once per destination rank (value = expected distinct ranks per
+                        token; sizes the per-rank-pair capacity); unset = once per (token, expert)  [unset]
+  QWEN35_MOE_DISPATCH   pytorch (indexed copy / add) | nki (indirect-DMA dispatch / combine kernels)  [pytorch]
+  QWEN35_MOE_KERNEL     pytorch (einsums) | nki (NKI SwiGLU expert-MLP kernels)  [pytorch]
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
   QWEN35_GDN_KERNEL     pytorch (chunked rule) | nki (nkilib gdn_cte forward)  [pytorch]
   QWEN35_COMPILE_MODE   none | blocks | sublayers (attention and MoE halves compiled separately)  [blocks]
@@ -68,6 +72,11 @@ REMAT_SAVE_DEFAULT = {("pytorch", "blocks"): "attention.in_proj_*", ("pytorch", 
                       ("nki", "blocks"): "none", ("nki", "sublayers"): "attention.in_proj_*"}
 
 
+def _optional_float(name: str) -> float | None:
+    v = os.environ.get(name, "")
+    return float(v) if v else None
+
+
 def _optional_int(name: str) -> int | None:
     v = os.environ.get(name, "")
     return int(v) if v else None
@@ -99,6 +108,9 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
                                layers=_optional_int("QWEN35_LAYERS"), vision_layers=_optional_int("QWEN35_VISION_LAYERS"),
                                capacity_factor=env("QWEN35_CAPACITY", 2.0),
                                gdn_kernel=gdn_kernel,
+                               ep_ranks_per_token=_optional_float("QWEN35_EP_RANKS_PER_TOKEN"),
+                               expert_kernel=env("QWEN35_MOE_KERNEL", "pytorch"),
+                               dispatch_kernel=env("QWEN35_MOE_DISPATCH", "pytorch"),
                                compile_mode=compile_mode)
     checkpointer = None
     if pretrained or save_every > 0:

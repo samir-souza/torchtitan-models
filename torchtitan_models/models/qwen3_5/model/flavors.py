@@ -59,7 +59,9 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
                        layers: int | None = None, vision_layers: int | None = None,
                        capacity_factor: float | None = 2.0, gdn_chunk: int = 64,
                        image_size: int = 448, router_aux_loss: bool = True, compile_mode: str = "blocks",
-                       compile_backend: str = "neuron", gdn_kernel: str = "pytorch") -> Qwen35TrnModel.Config:
+                       compile_backend: str = "neuron", gdn_kernel: str = "pytorch",
+                       ep_ranks_per_token: float | None = None,
+                       expert_kernel: str = "pytorch", dispatch_kernel: str = "pytorch") -> Qwen35TrnModel.Config:
     parallelism = parallelism or ParallelismConfig()
     for name in ("tensor_parallel_degree", "context_parallel_degree", "pipeline_parallel_degree"):
         if getattr(parallelism, name, 1) not in (1, -1):
@@ -78,7 +80,8 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
         **{**_fields(old), "kernel": kernel_cls.Config(seq_len=seq_len, chunk_size=gdn_chunk,
                                                        **_fields(old.kernel))}, seq_len=seq_len))
     n_exp = _replace_all(cfg, RoutedExperts.Config, lambda old: StaticRoutedExperts.Config(
-        **_fields(old), capacity_factor=capacity_factor))
+        **_fields(old), capacity_factor=capacity_factor, ep_ranks_per_token=ep_ranks_per_token,
+        expert_kernel=expert_kernel, dispatch_kernel=dispatch_kernel))
     text_attn = [layer.attention for layer in cfg.layers if hasattr(layer.attention, "inner_attention")
                  and not isinstance(layer.attention.inner_attention, RowInnerGDN.Config)]
     for attn in text_attn:
