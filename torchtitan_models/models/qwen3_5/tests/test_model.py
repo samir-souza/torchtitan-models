@@ -1,0 +1,61 @@
+"""CPU unit tests on torchtitan's tiny ``debugmodel_moe`` Qwen3.5 with the Neuron / CPU seams."""
+
+from __future__ import annotations
+
+import torch
+
+S = 64
+
+
+def _model(**kw):
+    from torchtitan_models.models.qwen3_5.model import build_model_config
+
+    torch.manual_seed(0)
+    cfg = build_model_config("debugmodel_moe", seq_len=S, capacity_factor=None, image_size=64, **kw)
+    with torch.device("meta"):
+        m = cfg.build()
+    m.to_empty(device="cpu")
+    m.init_states()
+    return m.float().eval()
+
+
+def test_seams_replaced():
+    from torchtitan_models.models.qwen3_5.model.gdn import ChunkGDNKernel, RowInnerGDN
+    from torchtitan_models.models.qwen3_5.model.moe import StaticRoutedExperts
+    from torchtitan_models.models.qwen3_5.model.vision import ImageSDPA, RowVisionEncoder
+    from torchtitan_models.models.smolvlm2.model.model import CausalSDPA
+
+    m = _model()
+    kinds = [type(layer.attention.inner_attention) for layer in m.layers.values()]
+    assert kinds.count(RowInnerGDN) == 3 and kinds.count(CausalSDPA) == 1
+    assert all(isinstance(layer.attention.inner_attention.kernel, ChunkGDNKernel)
+               for layer in m.layers.values() if isinstance(layer.attention.inner_attention, RowInnerGDN))
+    assert all(isinstance(layer.feed_forward.routed_experts, StaticRoutedExperts) for layer in m.layers.values())
+    assert isinstance(m.vision_encoder, RowVisionEncoder)
+    assert all(isinstance(blk.attn.flex_attention, ImageSDPA) for blk in m.vision_encoder.layers.values())
+
+
+def test_rows_are_independent_and_causal():
+    m = _model()
+    torch.manual_seed(1)
+    tok = torch.randint(0, 1000, (2 * S,))
+    pos = torch.arange(S).repeat(2)
+    with torch.no_grad():
+        both = m(tok, positions=pos)
+        alone = m(tok[:S], positions=pos[:S])
+        tok2 = tok.clone()
+        tok2[S - 5:S] = 3  # change the tail of row 0
+        tail = m(tok2, positions=pos)
+    torch.testing.assert_close(both[:S], alone, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(both[:S - 5], tail[:S - 5], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(both[S:], tail[S:], rtol=1e-4, atol=1e-4)
+
+
+def test_training_backward_reaches_every_trainable_parameter():
+    m = _model(router_aux_loss=False).train()
+    tok = torch.randint(0, 1000, (S,))
+    out = m(tok, positions=torch.arange(S))
+    torch.nn.functional.cross_entropy(out[:-1].float(), tok[1:]).backward()
+    no_grad = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None
+               and not n.startswith("vision_encoder.")]  # text-only batch: the dummy image path still connects
+    assert not no_grad, no_grad[:5]
