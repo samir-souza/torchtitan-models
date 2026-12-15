@@ -19,11 +19,11 @@ Environment knobs (defaults in brackets):
   QWEN35_EP             expert-parallel degree (static all-to-all; experts shard over the rest by FSDP)  [1]
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
   QWEN35_GDN_KERNEL     pytorch (chunked rule) | nki (nkilib gdn_cte forward)  [pytorch]
-  QWEN35_COMPILE_MODE   none | blocks                                    [blocks]
+  QWEN35_COMPILE_MODE   none | blocks | sublayers (attention and MoE halves compiled separately)  [blocks]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
   QWEN35_REMAT          none | full (recompute each block in backward, saving ``QWEN35_REMAT_SAVE``)  [none]
   QWEN35_REMAT_SAVE     comma-separated remat regions kept under ``full`` (block-relative globs), or none
-                        [attention.in_proj_* with the pytorch GDN kernel, none with nki]
+                        [attention.in_proj_*; none with the nki GDN kernel and compile mode blocks]
   QWEN35_REDUCE_DTYPE   FSDP gradient reduce dtype                       [float32]
   QWEN35_FSDP_RESHARD   default | always | never                         [default]
   QWEN35_PRETRAINED     1 = load the checkpoint (truncated to the kept layers)  [1]
@@ -63,7 +63,9 @@ from torchtitan_models.paths import ASSETS  # noqa: E402
 # Saved under full recompute with the PyTorch GDN kernel: its input projections. Recomputing them together with the
 # plain-PyTorch GDN core inside the compiled backward gives wrong gradients on Neuron (and a neuronx-cc internal
 # error at 2048 tokens; docs/STATUS.md). Cost ~12k values per token per GDN layer. The NKI kernel needs nothing kept.
-REMAT_SAVE_DEFAULT = {"pytorch": "attention.in_proj_*", "nki": "none"}
+# With compile_mode=sublayers the NKI GDN half compiles fastest with them kept too (143 vs 238 ms per GDN layer).
+REMAT_SAVE_DEFAULT = {("pytorch", "blocks"): "attention.in_proj_*", ("pytorch", "sublayers"): "attention.in_proj_*",
+                      ("nki", "blocks"): "none", ("nki", "sublayers"): "attention.in_proj_*"}
 
 
 def _optional_int(name: str) -> int | None:
@@ -88,7 +90,8 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
         raise ValueError(f"QWEN35_ADAM must be fused, foreach or single, got {adam!r}")
     remat = env("QWEN35_REMAT", "none")
     gdn_kernel = env("QWEN35_GDN_KERNEL", "pytorch")
-    save = env("QWEN35_REMAT_SAVE", REMAT_SAVE_DEFAULT.get(gdn_kernel, "none"))
+    compile_mode = env("QWEN35_COMPILE_MODE", "blocks")
+    save = env("QWEN35_REMAT_SAVE", REMAT_SAVE_DEFAULT.get((gdn_kernel, compile_mode), "none"))
     remat_save = [] if save == "none" else [r for r in save.split(",") if r]
     if remat not in ("none", "full"):
         raise ValueError(f"QWEN35_REMAT must be none or full, got {remat!r}")
@@ -96,7 +99,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
                                layers=_optional_int("QWEN35_LAYERS"), vision_layers=_optional_int("QWEN35_VISION_LAYERS"),
                                capacity_factor=env("QWEN35_CAPACITY", 2.0),
                                gdn_kernel=gdn_kernel,
-                               compile_mode=env("QWEN35_COMPILE_MODE", "blocks"))
+                               compile_mode=compile_mode)
     checkpointer = None
     if pretrained or save_every > 0:
         checkpointer = CheckpointManager.Config(

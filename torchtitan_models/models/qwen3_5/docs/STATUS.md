@@ -159,6 +159,21 @@ gradients at the bf16 floor. No input projections need to be kept under recomput
 workaround), which frees ~3 GB per core. Full model, 64 cores, 1024 x 4096 tokens per step, random weights:
 154.6 s per step (PyTorch GDN: 274 s), identical loss curve (to 3e-4), peak 13.6 GiB per core (was 17.5).
 
+## Split compile of the GDN layers (``QWEN35_COMPILE_MODE=sublayers``)
+
+- **Layout:** each GDN layer is compiled as two graphs, the GDN half and the MoE half. Each half is its own remat
+  region traced inside its graph, and the GDN input projections are kept. Full-attention layers stay one graph.
+- **Why:** compiled together, a GDN layer's backward spills its hidden-state tensors. One core, 4096 tokens,
+  forward + backward with recompute:
+  - one graph: 247 ms (the same with or without the projections kept);
+  - two graphs: 143 ms (GDN half 66 ms with projections kept, 164 ms without; MoE half 74 ms).
+  - Attention layer: 93 ms as one graph, 174 ms split.
+- **Full model**, 64 cores, 1024 x 4096 tokens per step, random weights, one row per core:
+  - **106.1 s per step** (blocks: 154.6 s);
+  - the same loss curve (2.4e-4);
+  - peak 18.8 GiB per core.
+- **Local batch:** two rows per core don't fit (the 1 GB embedding / head gathers fail).
+
 ## Performance plan
 
 Measured components alone (4096 tokens, compiled, one core): GDN 0.35 s, MoE 0.14 s per layer; with the decoder

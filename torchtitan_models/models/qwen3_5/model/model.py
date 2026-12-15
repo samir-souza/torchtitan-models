@@ -34,7 +34,8 @@ from torchtitan.models.qwen3_5.model import Qwen35Model
 
 from .moe import StaticRoutedExperts
 
-COMPILE_MODES = ("none", "blocks")
+COMPILE_MODES = ("none", "blocks", "sublayers")
+SUBLAYERS = ("attention", "feed_forward")  # compiled (and recomputed) separately under compile_mode="sublayers"
 
 
 def _annotate_replicated(model: torch.nn.Module, parallelism_context: ParallelismContext) -> None:
@@ -53,6 +54,12 @@ def _annotate_replicated(model: torch.nn.Module, parallelism_context: Parallelis
                 spmd.assert_type(param, spmd.R)
 
 
+def _is_gdn_layer(layer: torch.nn.Module) -> bool:
+    from torchtitan.models.common.attention.gdn import GDN
+
+    return isinstance(getattr(layer, "attention", None), GDN)
+
+
 class Qwen35TrnModel(Qwen35Model):
     @dataclass(kw_only=True, slots=True)
     class Config(Qwen35Model.Config):
@@ -65,6 +72,27 @@ class Qwen35TrnModel(Qwen35Model):
         mode = self.config.compile_mode
         if mode not in COMPILE_MODES:
             raise ValueError(f"unknown compile_mode {mode!r}; expected one of {COMPILE_MODES}")
+        if mode == "sublayers":
+            # GDN layers: one compiled graph per layer half (GDN, MoE) instead of one per layer. Compiled together,
+            # a GDN layer's backward spills its hidden-state tensors: one core, 4096 tokens, forward + backward with
+            # recompute, 247 ms as one graph vs 143 ms as two (GDN input projections kept). Remat follows the
+            # graphs: each half is its own torch_remat region, traced inside its compiled graph (an eager checkpoint
+            # around a compiled module would run it eagerly); the norms and residual adds between the halves run
+            # eagerly and are kept. Full-attention layers stay one graph (93 ms vs 174 ms split).
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
+            split = {layer_id for layer_id, layer in self.layers.items() if _is_gdn_layer(layer)}
+            if activation_remat is not None:
+                self._apply_sublayer_remat(activation_remat, split)
+                activation_remat = None
+            for layer_id, layer in self.layers.items():
+                if layer_id in split:
+                    for name in SUBLAYERS:
+                        getattr(layer, name).compile(backend=self.config.compile_backend, dynamic=False)
+                else:
+                    layer.compile(backend=self.config.compile_backend, dynamic=False)
+            if self.vision_encoder is not None:
+                for block in self.vision_encoder.layers.values():
+                    block.compile(backend=self.config.compile_backend, dynamic=False)
         if mode == "blocks":
             # ``Module.compile`` compiles ``_call_impl``, so it traces whatever ``forward`` is at call time: with
             # activation remat (applied by super() below) that is torch_remat.checkpoint, traced as the checkpoint
@@ -88,6 +116,26 @@ class Qwen35TrnModel(Qwen35Model):
         return super().parallelize(parallelism_context=parallelism_context, training=training,
                                    parallelism=parallelism, local_compile_regions=local_compile_regions,
                                    activation_remat=activation_remat, dump_folder=dump_folder)
+
+    def _apply_sublayer_remat(self, cfg: ActivationRematConfig, split: set[str]) -> None:
+        """``cfg`` applied per decoder-layer half (``SUBLAYERS``) for the layers in ``split``, per layer otherwise (as
+        torchtitan); vision blocks as torchtitan. Region names stay layer-relative (``attention.in_proj_*``): the
+        patterns are configured on the layer."""
+        import torch_remat as remat
+
+        def wrap(module, region):
+            module.forward = remat.checkpoint(region_name=region, determinism_check=cfg.determinism_check,
+                                              preserve_rng_state=False, saved_tensors_hooks=None)(module.forward)
+
+        for layer_id, layer in self.layers.items():
+            layer.configure_remat_regions(cfg.save_regions, cfg.recompute_regions)
+            if layer_id in split:
+                for name in SUBLAYERS:
+                    wrap(getattr(layer, name), f"layers.{layer_id}.{name}")
+            else:
+                wrap(layer, f"layers.{layer_id}")
+        if self.vision_encoder is not None:
+            cfg.apply(self.vision_encoder)
 
     def _apply_fsdp(self, *, parallelism_context: ParallelismContext, training: TrainingConfig,
                     parallelism: ParallelismConfig) -> None:
