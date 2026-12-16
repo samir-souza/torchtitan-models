@@ -256,10 +256,15 @@ micro-step; 1024 x 4096 tokens per step in 44.9 s.
 
 ## Performance plan
 
-Measured components alone (4096 tokens, compiled, one core): GDN 0.35 s, MoE 0.14 s per layer; with the decoder
-layer and recompute ~0.8 s (GDN layer) / ~0.4 s (attention layer). Next:
-1. GDN: done (above).
-2. MoE: dropless blockwise experts from nkilib ``experimental/moe`` (forward + backward), adapting
-   aws-neuron/torchtitan-neuron's NKI MoE ops (BSD-3; that fork itself targets torchtitan 0.2 and has no Neuron GDN).
-3. Compile the output head + chunked loss; selective recompute once memory allows; attention kernel.
-4. Then the vision + text data path (CC12M + FineWeb) and its throughput.
+Full model, 64 cores, 4 rows per core per micro-step: 11.3 s per micro-step, 44.9 s per 1024 x 4096-token step.
+Done: NKI GDN forward / backward, split compile, NKI MoE dispatch / combine (+ one copy per destination rank),
+4 rows per core (folded norms, vocabulary-chunked loss), GDN short convolution + per-row GDN calls. Backlog, by
+expected gain per step:
+1. **Fused GDN prologue** (NKI, forward + backward): short convolution + silu, l2norm(q, k), beta / decay gates,
+   written head-major for the GDN kernel; later the gated RMSNorm epilogue. Today these and their layout transposes
+   are the largest non-kernel cost of the GDN half (~7 % of the step estimated).
+2. **Loss phase** (~1 s per micro-step, ~0.4 s floor): larger token chunks, or nkilib's ``loss/cross_entropy``.
+3. **Overlap the expert all-to-all** with compute (~1.4 s per micro-step exposed): token-chunked MoE pipelining.
+4. **Attention layers** (~2 s per micro-step): not profiled at 4 rows yet.
+5. NKI expert MLP (faster alone, slower in the full model: integration cost), dropless blockwise experts.
+6. Then the vision + text data path (CC12M + FineWeb) and its throughput.
