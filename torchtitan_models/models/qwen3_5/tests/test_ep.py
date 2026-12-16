@@ -79,8 +79,9 @@ def test_static_ep_matches_unsharded_experts():
             assert r[key] < 1e-5, (rank, key, r)
 
 
-def _pairs_worker(rank: int, port: int, out: dict, routing: str) -> None:
-    """``ep_ranks_per_token`` (one copy per destination rank) vs the unsharded experts, dropless."""
+def _pairs_worker(rank: int, port: int, out: dict, routing: str, path: str) -> None:
+    """``ep_ranks_per_token`` (one copy per destination rank) vs the unsharded experts, dropless. ``path="nki"``:
+    the gather-kernel composition (``_forward_nki_pairs``; on CPU its ops run the torch references)."""
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=WORLD)
     try:
@@ -106,7 +107,10 @@ def _pairs_worker(rank: int, port: int, out: dict, routing: str) -> None:
         ep.ep_group, ep.ep_ranks_per_token = dist.group.WORLD, float(min(K, WORLD))
         x_ep = x.clone().requires_grad_()
         s_ep = scores.clone().requires_grad_()
-        y = ep(x_ep, s_ep, ids, torch.bincount(ids.flatten(), minlength=E))
+        if path == "nki":
+            y = ep._forward_nki_pairs(x_ep, s_ep, ids)
+        else:
+            y = ep(x_ep, s_ep, ids, torch.bincount(ids.flatten(), minlength=E))
         (y * up).sum().backward()
         y_ref = full(x, scores, ids, torch.bincount(ids.flatten(), minlength=E)).detach()
         res = {"out": float((y.detach() - y_ref).abs().max()), "in_grad": float((x_ep.grad - x_ref.grad).abs().max()),
@@ -121,12 +125,13 @@ def _pairs_worker(rank: int, port: int, out: dict, routing: str) -> None:
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs gloo")
+@pytest.mark.parametrize("path", ["pytorch", "nki"])
 @pytest.mark.parametrize("routing", ["contiguous", "random"])
-def test_ep_one_copy_per_destination_matches_unsharded(routing):
+def test_ep_one_copy_per_destination_matches_unsharded(routing, path):
     port = _free_port()
     with mp.Manager() as manager:
         out = manager.dict()
-        mp.start_processes(_pairs_worker, args=(port, out, routing), nprocs=WORLD, start_method="spawn", join=True)
+        mp.start_processes(_pairs_worker, args=(port, out, routing, path), nprocs=WORLD, start_method="spawn", join=True)
         res = dict(out)
     for rank, r in res.items():
         assert r["dropped"] == 0, (rank, r)

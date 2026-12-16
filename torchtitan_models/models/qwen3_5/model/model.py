@@ -36,6 +36,7 @@ from .moe import StaticRoutedExperts
 
 COMPILE_MODES = ("none", "blocks", "sublayers")
 SUBLAYERS = ("attention", "feed_forward")  # compiled (and recomputed) separately under compile_mode="sublayers"
+SUBLAYER_NORMS = {"attention": "attention_norm", "feed_forward": "ffn_norm"}  # each half's pre-norm, folded into it
 
 
 def _annotate_replicated(model: torch.nn.Module, parallelism_context: ParallelismContext) -> None:
@@ -52,6 +53,28 @@ def _annotate_replicated(model: torch.nn.Module, parallelism_context: Parallelis
         for param in model.parameters():
             if id(param) not in skip:
                 spmd.assert_type(param, spmd.R)
+
+
+def _fold_sublayer_norms(layer: torch.nn.Module) -> None:
+    """Run each half's pre-norm inside the half (``SUBLAYER_NORMS``): the half computes ``sub(norm(x))`` and the layer's
+    own norm call becomes the identity. Parameters stay where they are (state dict, FSDP unit unchanged).
+
+    Why: run eagerly between the compiled halves, the fp32 ``OffsetRMSNorm`` keeps its fp32 input and normalized
+    tensor for the backward (64 MiB per 4096-token row and norm, ~128 MiB per row per layer measured). Inside the
+    half's recompute region only the half's bf16 input is kept and the norm is recomputed."""
+    for name, norm_name in SUBLAYER_NORMS.items():
+        sub, norm = getattr(layer, name), getattr(layer, norm_name)
+        norm_forward, sub_forward = norm.forward, sub.forward
+
+        def fused(x, *args, _sub_forward=sub_forward, _norm_forward=norm_forward, **kwargs):
+            return _sub_forward(_norm_forward(x), *args, **kwargs)
+
+        sub.forward = fused
+        norm.forward = _identity
+
+
+def _identity(x: torch.Tensor) -> torch.Tensor:
+    return x
 
 
 def _is_gdn_layer(layer: torch.nn.Module) -> bool:
@@ -78,9 +101,12 @@ class Qwen35TrnModel(Qwen35Model):
             # recompute, 247 ms as one graph vs 143 ms as two (GDN input projections kept). Remat follows the
             # graphs: each half is its own torch_remat region, traced inside its compiled graph (an eager checkpoint
             # around a compiled module would run it eagerly); the norms and residual adds between the halves run
-            # eagerly and are kept. Full-attention layers stay one graph (93 ms vs 174 ms split).
+            # eagerly and are kept. Full-attention layers stay one graph (93 ms vs 174 ms split). Each half's pre-norm
+            # runs inside the half (``_fold_sublayer_norms``): eager, it kept 128 MiB per row per layer of fp32 tensors.
             torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
             split = {layer_id for layer_id, layer in self.layers.items() if _is_gdn_layer(layer)}
+            for layer_id in split:
+                _fold_sublayer_norms(self.layers[layer_id])
             if activation_remat is not None:
                 self._apply_sublayer_remat(activation_remat, split)
                 activation_remat = None
@@ -196,8 +222,10 @@ class Qwen35TrnModel(Qwen35Model):
 
             fully_shard(layer, **cfg, shard_placement_fn=placement)
         fully_shard(self.tok_embeddings, **cfg)
-        # own unit: the chunked loss applies lm_head after the model's forward (torchtitan's decoder policy)
-        fully_shard([self.norm, self.lm_head], **{**cfg, "reshard_after_forward": parallelism.fsdp_reshard_after_forward == "always"})
+        # own unit: the chunked loss applies lm_head after the model's forward (torchtitan's decoder policy). The final
+        # norm stays with the root: grouped with the head, its forward would all-gather the whole head, which
+        # ``VocabChunkedLoss`` gathers piece by piece instead.
+        fully_shard(self.lm_head, **{**cfg, "reshard_after_forward": parallelism.fsdp_reshard_after_forward == "always"})
         fully_shard(self, **cfg)
         disable_fsdp_gradient_division(self)
 

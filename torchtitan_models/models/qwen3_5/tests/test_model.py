@@ -59,3 +59,28 @@ def test_training_backward_reaches_every_trainable_parameter():
     no_grad = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None
                and not n.startswith("vision_encoder.")]  # text-only batch: the dummy image path still connects
     assert not no_grad, no_grad[:5]
+
+
+def test_folded_sublayer_norms_match():
+    """compile_mode="sublayers" runs each GDN-layer half's pre-norm inside the half: same output and gradients."""
+    import copy
+
+    from torchtitan_models.models.qwen3_5.model.model import _fold_sublayer_norms, _is_gdn_layer
+
+    m = _model(router_aux_loss=False).train()
+    folded = copy.deepcopy(m)
+    gdn = [i for i, layer in folded.layers.items() if _is_gdn_layer(layer)]
+    assert gdn
+    for i in gdn:
+        _fold_sublayer_norms(folded.layers[i])
+    tok = torch.randint(0, 1000, (S,))
+    grads = []
+    for model in (m, folded):
+        out = model(tok, positions=torch.arange(S))
+        torch.nn.functional.cross_entropy(out[:-1].float(), tok[1:]).backward()
+        grads.append((out.detach(), {n: p.grad for n, p in model.named_parameters() if p.grad is not None}))
+    torch.testing.assert_close(grads[1][0], grads[0][0], rtol=1e-6, atol=1e-6)
+    assert grads[1][1].keys() == grads[0][1].keys()
+    assert any("attention_norm" in n for n in grads[1][1]) and any("ffn_norm" in n for n in grads[1][1])
+    for n, g in grads[0][1].items():
+        torch.testing.assert_close(grads[1][1][n], g, rtol=1e-5, atol=1e-6, msg=n)

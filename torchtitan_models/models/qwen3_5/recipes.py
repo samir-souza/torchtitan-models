@@ -25,6 +25,8 @@ Environment knobs (defaults in brackets):
   QWEN35_GDN_KERNEL     pytorch (chunked rule) | nki (nkilib gdn_cte forward)  [pytorch]
   QWEN35_COMPILE_MODE   none | blocks | sublayers (attention and MoE halves compiled separately)  [blocks]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
+  QWEN35_LOSS_VOCAB_CHUNKS  > 1: also chunk the vocabulary; the head is gathered piece by piece, never whole
+                        (``vocab_loss.VocabChunkedLoss``)  [1]
   QWEN35_REMAT          none | full (recompute each block in backward, saving ``QWEN35_REMAT_SAVE``)  [none]
   QWEN35_REMAT_SAVE     comma-separated remat regions kept under ``full`` (block-relative globs), or none
                         [attention.in_proj_*; none with the nki GDN kernel and compile mode blocks]
@@ -70,6 +72,15 @@ from torchtitan_models.paths import ASSETS  # noqa: E402
 # With compile_mode=sublayers the NKI GDN half compiles fastest with them kept too (143 vs 238 ms per GDN layer).
 REMAT_SAVE_DEFAULT = {("pytorch", "blocks"): "attention.in_proj_*", ("pytorch", "sublayers"): "attention.in_proj_*",
                       ("nki", "blocks"): "none", ("nki", "sublayers"): "attention.in_proj_*"}
+
+
+def _loss_config():
+    chunks, vocab_chunks = env("QWEN35_LOSS_CHUNKS", 8), env("QWEN35_LOSS_VOCAB_CHUNKS", 1)
+    if vocab_chunks > 1:
+        from torchtitan_models.models.qwen3_5.vocab_loss import VocabChunkedLoss
+
+        return VocabChunkedLoss.Config(num_chunks=chunks, vocab_chunks=vocab_chunks, loss_fn=CrossEntropyLoss.Config())
+    return ChunkedLossWrapper.Config(num_chunks=chunks, loss_fn=CrossEntropyLoss.Config())
 
 
 def _optional_float(name: str) -> float | None:
@@ -123,7 +134,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
         hf_assets_path=ckpt,
         tokenizer=HuggingFaceTokenizer.Config(),
         model=model,
-        loss=ChunkedLossWrapper.Config(num_chunks=env("QWEN35_LOSS_CHUNKS", 8), loss_fn=CrossEntropyLoss.Config()),
+        loss=_loss_config(),
         parallelism=parallelism,
         training=TrainingConfig(
             max_context_length=seq_len, num_tokens_per_microbatch_per_dp_rank=rows * seq_len,

@@ -192,6 +192,38 @@ torch reference of each op (``tests/test_kernels.py::test_slot_dispatch_matches_
   only allowed for the SBUF accumulator (``n_pe=0``), and asserted.
 - **Full model**, 64 cores, one 64-row micro-step: 5.8 s (was 6.8 s), the same losses (4e-5), peak 19.2 GiB.
 
+## Rows per core: memory and the head
+
+Trainium2 needs several rows per core to be efficient: one core, compiled, with recompute (ms per 4096-token row):
+
+| graph | 1 row | 2 rows | 4 rows |
+|---|---:|---:|---:|
+| GDN half, nothing kept | 166 | 164 | **54** |
+| GDN half, input projections kept | 66 | 169 | 57 |
+| MoE half | 44-49 | 21 | **18** |
+| attention layer | 51 | 42 | **40** |
+
+1-2 rows hit a compiler pathology in the GDN half; at 4 rows recompute keeps nothing and is still the fastest.
+Three changes make 4 rows fit a core's 24 GB and pay off:
+- **Pre-norms inside the halves** (``compile_mode=sublayers``, ``model._fold_sublayer_norms``). Run eagerly between
+  the compiled halves, the fp32 ``OffsetRMSNorm`` kept its fp32 input and output for the backward: 128 MiB per row
+  per layer (measured: 0.56 vs 0.205 GiB per layer at 4 rows). Now each half recomputes its norm.
+- **One copy per destination with the NKI kernels** (``QWEN35_MOE_DISPATCH=nki`` + ``QWEN35_EP_RANKS_PER_TOKEN``,
+  ``StaticRoutedExperts._forward_nki_pairs``): the four indexed copies of the pair path are row gathers through slot
+  maps (send = dispatch, receiver slots = dispatch, weighted sum per pair = combine, per-token sum = collect). The
+  all-to-alls inside the MoE graphs run at the link rate (24.8 ms each for 512 MiB at 4 rows) and block the graph;
+  under the fake balanced gate a token's experts sit on 2 ranks, so they shrink 4x (6.2 ms). Exact vs the
+  unsharded experts (``tests/test_ep.py``). With a learned router a token's experts usually span ~8 ranks: little
+  gain there.
+- **Vocabulary-chunked loss** (``QWEN35_LOSS_VOCAB_CHUNKS``, ``vocab_loss.VocabChunkedLoss``): torchtitan's
+  chunked loss gathers the whole 1 GB head and keeps its whole gradient until the last chunk, at the memory peak
+  (end of the forward); at 4 rows that overflowed the core and the runtime stalled ~4.6 s per micro-step freeing
+  and retrying allocations. The head now stays sharded and is gathered one vocabulary piece at a time (two
+  passes: online log-sum-exp, then gradients with an immediate fp32 reduce-scatter). Matches torchtitan's loss
+  (``tests/test_vocab_loss.py``, also under FSDP). The head is its own FSDP unit (the final norm moved to the root).
+
+Full model, 64 cores, 4 rows per core, one micro-step: 13.5 s (3.4 s per row; 1 row per core: 5.37 s).
+
 ## Performance plan
 
 Measured components alone (4096 tokens, compiled, one core): GDN 0.35 s, MoE 0.14 s per layer; with the decoder

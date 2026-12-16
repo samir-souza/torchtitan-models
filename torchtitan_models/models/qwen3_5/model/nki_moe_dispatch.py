@@ -562,6 +562,18 @@ class _Combine(torch.autograd.Function):
         return dy, dw, None, None, None
 
 
+class _Collect(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, g, slot_tk, slot_token):
+        ctx.save_for_backward(slot_token)
+        return moe_gather_sum(g, slot_tk, None)
+
+    @staticmethod
+    def backward(ctx, dout):
+        (slot_token,) = ctx.saved_tensors
+        return moe_dispatch(dout.contiguous(), slot_token), None, None
+
+
 def slot_scores(w: torch.Tensor, slot_tk: torch.Tensor, n_slots: int) -> torch.Tensor:
     """s_slot [S] fp32: the weight of the assignment that owns each slot (0 for empty slots)."""
     s = w.new_zeros(n_slots + 1, dtype=torch.float32)
@@ -581,3 +593,9 @@ def moe_combine_autograd(y: torch.Tensor, w: torch.Tensor, slot_tk: torch.Tensor
     if s_slot is None:
         s_slot = slot_scores(w.detach(), slot_tk, y.shape[0])
     return _Combine.apply(y, w, slot_tk, slot_token, s_slot)
+
+
+def moe_collect_autograd(g: torch.Tensor, slot_tk: torch.Tensor, slot_token: torch.Tensor) -> torch.Tensor:
+    """out [T, D] = sum_k g[slot_tk[t, k]] (unweighted; each slot owned by at most one (t, k)) with autograd:
+    dg = moe_dispatch(dout, slot_token). The transpose of ``moe_dispatch_autograd``."""
+    return _Collect.apply(g, slot_tk, slot_token)
