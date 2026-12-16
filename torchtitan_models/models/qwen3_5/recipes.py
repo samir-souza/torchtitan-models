@@ -24,6 +24,7 @@ Environment knobs (defaults in brackets):
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
   QWEN35_GDN_KERNEL     pytorch (chunked rule) | nki (nkilib gdn_cte forward)  [pytorch]
   QWEN35_COMPILE_MODE   none | blocks | sublayers (attention and MoE halves compiled separately)  [blocks]
+  QWEN35_GDN_ROWS_PER_CALL  sublayers: rows per compiled call of the GDN half (unset = the whole micro-batch)  [unset]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
   QWEN35_LOSS_VOCAB_CHUNKS  > 1: also chunk the vocabulary; the head is gathered piece by piece, never whole
                         (``vocab_loss.VocabChunkedLoss``)  [1]
@@ -122,7 +123,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
                                ep_ranks_per_token=_optional_float("QWEN35_EP_RANKS_PER_TOKEN"),
                                expert_kernel=env("QWEN35_MOE_KERNEL", "pytorch"),
                                dispatch_kernel=env("QWEN35_MOE_DISPATCH", "pytorch"),
-                               compile_mode=compile_mode)
+                               compile_mode=compile_mode, gdn_rows_per_call=_optional_int("QWEN35_GDN_ROWS_PER_CALL"))
     checkpointer = None
     if pretrained or save_every > 0:
         checkpointer = CheckpointManager.Config(

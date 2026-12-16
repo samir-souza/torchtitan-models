@@ -61,7 +61,8 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
                        image_size: int = 448, router_aux_loss: bool = True, compile_mode: str = "blocks",
                        compile_backend: str = "neuron", gdn_kernel: str = "pytorch",
                        ep_ranks_per_token: float | None = None,
-                       expert_kernel: str = "pytorch", dispatch_kernel: str = "pytorch") -> Qwen35TrnModel.Config:
+                       expert_kernel: str = "pytorch", dispatch_kernel: str = "pytorch",
+                       gdn_rows_per_call: int | None = None) -> Qwen35TrnModel.Config:
     parallelism = parallelism or ParallelismConfig()
     for name in ("tensor_parallel_degree", "context_parallel_degree", "pipeline_parallel_degree"):
         if getattr(parallelism, name, 1) not in (1, -1):
@@ -112,4 +113,5 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
     # blocks around every Linear (and fall back to eager there).
     for _, lin, _, _ in cfg.traverse(Linear.Config):
         lin.inplace_wgrad_accum = False
-    return Qwen35TrnModel.Config(**_fields(cfg), compile_mode=compile_mode, compile_backend=compile_backend)
+    return Qwen35TrnModel.Config(**_fields(cfg), compile_mode=compile_mode, compile_backend=compile_backend,
+                                 gdn_rows_per_call=gdn_rows_per_call)

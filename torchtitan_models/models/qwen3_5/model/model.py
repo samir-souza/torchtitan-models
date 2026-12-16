@@ -73,6 +73,18 @@ def _fold_sublayer_norms(layer: torch.nn.Module) -> None:
         norm.forward = _identity
 
 
+def _per_row_calls(fn, tokens_per_call: int):
+    """``fn`` (a GDN half: ``fn(x_TD, *args)``) applied to consecutive ``tokens_per_call`` slices of ``x_TD`` and
+    concatenated. Exact for GDN halves: the short convolution and the recurrent state restart at every row."""
+
+    def call(x_TD, *args, **kwargs):
+        if x_TD.shape[0] <= tokens_per_call:
+            return fn(x_TD, *args, **kwargs)
+        return torch.cat([fn(x, *args, **kwargs) for x in x_TD.split(tokens_per_call)], 0)
+
+    return call
+
+
 def _identity(x: torch.Tensor) -> torch.Tensor:
     return x
 
@@ -88,6 +100,10 @@ class Qwen35TrnModel(Qwen35Model):
     class Config(Qwen35Model.Config):
         compile_mode: str = "blocks"
         compile_backend: str = "neuron"
+        gdn_rows_per_call: int | None = None
+        """``compile_mode="sublayers"``: run each GDN layer's GDN half on this many rows per compiled call (``None``:
+        all rows of the micro-batch at once). The GDN half scales badly with rows while the MoE half and the attention
+        layers gain: one core, forward + backward with recompute, 40 ms for 1 row vs 242 ms for 4."""
 
     def parallelize(self, *, parallelism_context: ParallelismContext, training: TrainingConfig,
                     parallelism: ParallelismConfig, local_compile_regions: list[str],
@@ -110,10 +126,18 @@ class Qwen35TrnModel(Qwen35Model):
             if activation_remat is not None:
                 self._apply_sublayer_remat(activation_remat, split)
                 activation_remat = None
+            rows_per_call = self.config.gdn_rows_per_call
             for layer_id, layer in self.layers.items():
                 if layer_id in split:
                     for name in SUBLAYERS:
-                        getattr(layer, name).compile(backend=self.config.compile_backend, dynamic=False)
+                        sub = getattr(layer, name)
+                        if name == "attention" and rows_per_call is not None:
+                            # compile the (remat-wrapped, norm-folded) forward itself; the row loop stays eager
+                            tokens = rows_per_call * sub.inner_attention.seq_len
+                            sub.forward = _per_row_calls(torch.compile(
+                                sub.forward, backend=self.config.compile_backend, dynamic=False), tokens)
+                        else:
+                            sub.compile(backend=self.config.compile_backend, dynamic=False)
                 else:
                     layer.compile(backend=self.config.compile_backend, dynamic=False)
             if self.vision_encoder is not None:

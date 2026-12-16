@@ -84,3 +84,16 @@ def test_folded_sublayer_norms_match():
     assert any("attention_norm" in n for n in grads[1][1]) and any("ffn_norm" in n for n in grads[1][1])
     for n, g in grads[0][1].items():
         torch.testing.assert_close(grads[1][1][n], g, rtol=1e-5, atol=1e-6, msg=n)
+
+
+def test_gdn_half_per_row_calls_match():
+    """``gdn_rows_per_call``: the GDN half applied row by row equals one call on all rows."""
+    from torchtitan_models.models.qwen3_5.model.model import _is_gdn_layer, _per_row_calls
+
+    m = _model()
+    layer = next(layer for layer in m.layers.values() if _is_gdn_layer(layer))
+    x = torch.randn(3 * S, layer.attention_norm.weight.shape[0])
+    with torch.no_grad():
+        whole = layer.attention(x, None)
+        rows = _per_row_calls(layer.attention, S)(x, None)
+    torch.testing.assert_close(rows, whole, rtol=1e-5, atol=1e-6)

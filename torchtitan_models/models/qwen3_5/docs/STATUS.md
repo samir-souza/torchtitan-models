@@ -224,6 +224,22 @@ Three changes make 4 rows fit a core's 24 GB and pay off:
 
 Full model, 64 cores, 4 rows per core, one micro-step: 13.5 s (3.4 s per row; 1 row per core: 5.37 s).
 
+**GDN half: short convolution and per-row calls.** Device profile of the GDN half (one core, 4 rows, replayed
+NEFFs): VectorE-bound (88 % active forward, 79 % backward), 14 GB of spill traffic in the backward, and the largest
+VectorE item was the depthwise causal short convolution (``F.conv1d(groups=C)``: 62 of 108 ms forward, 69 of
+213 ms backward of summed VectorE time). ``RowInnerGDN.short_convolution`` is now four shifted multiply-adds along
+time in a ``[rows, channels, time]`` layout with fp32 accumulation (the layout of nkilib's inference
+``gdn_conv1d``). One core, forward + backward with recompute, GDN half:
+
+| | 1 row | 4 rows |
+|---|---:|---:|
+| ``F.conv1d`` | 166 ms | 217 ms |
+| shifted multiply-adds | **40 ms** | 242 ms |
+
+The GDN half still scales badly with rows, so ``gdn_rows_per_call`` (``QWEN35_GDN_ROWS_PER_CALL``) runs it one row
+per compiled call while the MoE half and the attention layers keep the whole micro-batch (exact: the convolution
+and the recurrent state restart at each row). Full model, 4 rows per core: 12.24 s per micro-step (was 13.5 s).
+
 ## Performance plan
 
 Measured components alone (4096 tokens, compiled, one core): GDN 0.35 s, MoE 0.14 s per layer; with the decoder

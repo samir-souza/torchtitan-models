@@ -167,7 +167,15 @@ class RowInnerGDN(InnerGDN):
     def short_convolution(self, x_TC: torch.Tensor, weight_C1W: torch.Tensor, initial_state=None, *,
                           cu_seqlens=None, routing=None) -> torch.Tensor:
         del initial_state, cu_seqlens, routing
+        # Depthwise causal conv as W shifted multiply-adds along time in the [rows, channels, time] layout (fp32 accumulation), the
+        # same as ``F.silu(F.conv1d(F.pad(x, [W - 1, 0]), w, groups=C))`` per row. neuronx-cc lowers the grouped
+        # conv1d through a [B, C, S] layout at ~20x the elementwise cost: at 4 rows it was the largest VectorE item of
+        # the GDN half (62 of 108 ms forward, 69 of 213 ms backward, plus GpSimd and spills).
         t, c = x_TC.shape
-        x_BCS = x_TC.reshape(t // self.seq_len, self.seq_len, c).transpose(1, 2)
-        y = F.silu(F.conv1d(F.pad(x_BCS, [weight_C1W.shape[-1] - 1, 0]), weight_C1W, None, groups=c))
-        return y.transpose(1, 2).reshape(t, c)
+        w = weight_C1W.shape[-1]
+        x_BCS = F.pad(x_TC.reshape(t // self.seq_len, self.seq_len, c).transpose(1, 2), [w - 1, 0])
+        w_CW = weight_C1W.reshape(c, w).float()
+        y = x_BCS[..., 0:self.seq_len].float() * w_CW[:, 0:1]
+        for k in range(1, w):
+            y = y + x_BCS[..., k:k + self.seq_len].float() * w_CW[:, k:k + 1]
+        return F.silu(y.to(x_TC.dtype)).transpose(1, 2).reshape(t, c)
