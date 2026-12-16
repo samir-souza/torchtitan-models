@@ -254,16 +254,26 @@ both kernels were latency-bound (sequential 128-token chunk recurrences of small
 GDN half (one core, 1 row, fwd + bwd with recompute): 39.7 -> 32.1 ms. Full model, 4 rows per core: 11.31 s per
 micro-step; 1024 x 4096 tokens per step in 44.9 s.
 
+**Fused GDN prologue** (``kernels/nki_gdn_prologue.gdn_prologue``, used by ``RowInnerGDN.run_stages`` on Neuron):
+the short convolution + silu, l2norm(q, k), decay / beta gates and the head-major layout of the GDN core inputs in
+one NKI forward and one NKI backward kernel (fp32 math, autograd saves only the inputs). The convolution runs on
+TensorE as a matmul against ``[diag(w3) | diag(w2) | diag(w1) | diag(w0)]`` fused with the transpose back to
+token-major. Before, these ops were the largest non-kernel cost of the GDN half (the backward graph was DMA-bound,
+3.8 GB of spills per row). One row: forward 0.45 ms, backward 1.37 ms of device time. GDN half (one core, 1 row,
+fwd + bwd with recompute): 32.1 -> 27.0 ms, errors vs CPU fp32 slightly lower. Loss: 2048-token chunks
+(``QWEN35_LOSS_CHUNKS=8`` at 4 rows) instead of 1024: 11.31 -> 11.06 s per micro-step.
+
 ## Performance plan
 
 Full model, 64 cores, 4 rows per core per micro-step: 11.3 s per micro-step, 44.9 s per 1024 x 4096-token step.
 Done: NKI GDN forward / backward, split compile, NKI MoE dispatch / combine (+ one copy per destination rank),
 4 rows per core (folded norms, vocabulary-chunked loss), GDN short convolution + per-row GDN calls. Backlog, by
 expected gain per step:
-1. **Fused GDN prologue** (NKI, forward + backward): short convolution + silu, l2norm(q, k), beta / decay gates,
-   written head-major for the GDN kernel; later the gated RMSNorm epilogue. Today these and their layout transposes
-   are the largest non-kernel cost of the GDN half (~7 % of the step estimated).
-2. **Loss phase** (~1 s per micro-step, ~0.4 s floor): larger token chunks, or nkilib's ``loss/cross_entropy``.
+1. **GDN epilogue**: the gated RMSNorm (and the layout back to token-major) in NKI, as the prologue.
+2. **Loss phase** (~0.75 s per micro-step, ~0.4 s floor). nkilib's ``loss/cross_entropy`` needs materialized
+   logits (8 GB at 4 rows): not usable.
+2b. **MoE half compute** (~19 ms per row excluding the all-to-all vs a ~5.7 ms matmul floor): dispatch kernels
+   waiting on semaphores in the backward graph, 7.9 GB of spills (one-core profile, preliminary).
 3. **Overlap the expert all-to-all** with compute (~1.4 s per micro-step exposed): token-chunked MoE pipelining.
 4. **Attention layers** (~2 s per micro-step): not profiled at 4 rows yet.
 5. NKI expert MLP (faster alone, slower in the full model: integration cost), dropless blockwise experts.

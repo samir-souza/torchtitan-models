@@ -187,8 +187,9 @@ class RowInnerGDN(InnerGDN):
 
     def run_stages(self, query_TC, key_TC, value_TC, a_TH, b_TH, conv_q_weight_C1W, conv_k_weight_C1W,
                    conv_v_weight_C1W, A_log_H, dt_bias_H, *, cu_seqlens, key_head_dim, value_head_dim, routing):
-        """torchtitan's stages; with the NKI kernel the convolution outputs go to the kernel head-major directly
-        (``[B, C, S]`` -> ``[B, H, S, D]``) instead of through ``[T, C]``: one transpose fewer per tensor and pass."""
+        """torchtitan's stages; with the NKI kernel on Neuron the fused NKI prologue (``kernels.nki_gdn_prologue``:
+        short convolution + silu, l2norm(q, k), decay / beta gates, head-major outputs, forward + backward) feeds the
+        GDN core op. Off Neuron (CPU tests) the same math runs in PyTorch, head-major."""
         from ..kernels.gdn_nki import NkiGDNKernel
 
         if not isinstance(self.kernel, NkiGDNKernel) or cu_seqlens is not None or routing is not None:
@@ -197,6 +198,16 @@ class RowInnerGDN(InnerGDN):
                                       key_head_dim=key_head_dim, value_head_dim=value_head_dim, routing=routing)
         t, s = query_TC.shape[0], self.seq_len
         b = t // s
+        if query_TC.device.type == "neuron":
+            # fused NKI prologue (conv + silu, l2norm, gates, head-major out) straight into the GDN core op
+            from ..kernels.gdn_nki import gdn_cte_fwd
+            from ..kernels.nki_gdn_prologue import gdn_prologue
+
+            q, k, v, g, beta = gdn_prologue(query_TC, key_TC, value_TC, a_TH, b_TH, conv_q_weight_C1W,
+                                            conv_k_weight_C1W, conv_v_weight_C1W, A_log_H, dt_bias_H, seq_len=s,
+                                            key_head_dim=key_head_dim, value_head_dim=value_head_dim)
+            out = gdn_cte_fwd(q, k, v, g, beta, self.kernel.mask_pack, self.kernel.bwd_mask_pack, key_head_dim ** -0.5)
+            return out.transpose(1, 2).reshape(t, *out.shape[1::2])
 
         def heads(x_TC, w, d):  # [B, C, S] -> [B, H, S, D]
             return self._short_convolution_BCS(x_TC, w).reshape(b, -1, d, s).transpose(2, 3)
