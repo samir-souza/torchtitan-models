@@ -86,7 +86,7 @@ class StaticRoutedExperts(RoutedExperts):
             from torchtitan.models.common.activation import SwiGLU
 
             if isinstance(self.activation_fn, SwiGLU):
-                from torchtitan_models.models.qwen3_5.model.nki_experts import expert_mlp_nki
+                from torchtitan_models.models.qwen3_5.kernels.nki_experts import expert_mlp_nki
 
                 return expert_mlp_nki(x_ECD, w13, w2)
         gate = torch.einsum("ecd,efd->ecf", x_ECD, w13[:, 0])
@@ -135,7 +135,7 @@ class StaticRoutedExperts(RoutedExperts):
         return dest_N.view(t, k).to(torch.int32), (slot_n // k).to(torch.int32)
 
     def _forward_nki_dispatch(self, x_TD, topk_scores_TK, topk_expert_ids_TK) -> torch.Tensor:
-        from torchtitan_models.models.qwen3_5.model.nki_moe_dispatch import (
+        from torchtitan_models.models.qwen3_5.kernels.nki_moe_dispatch import (
             moe_combine_autograd,
             moe_dispatch_autograd,
         )
@@ -258,7 +258,7 @@ class StaticRoutedExperts(RoutedExperts):
         per-token sum of the returned pairs = collect). The metadata moves with a gather of [T*K, 2*Kl] fp32."""
         from torch.distributed._functional_collectives import all_to_all_single_autograd
 
-        from torchtitan_models.models.qwen3_5.model.nki_moe_dispatch import (
+        from torchtitan_models.models.qwen3_5.kernels.nki_moe_dispatch import (
             moe_collect_autograd,
             moe_combine_autograd,
             moe_dispatch_autograd,

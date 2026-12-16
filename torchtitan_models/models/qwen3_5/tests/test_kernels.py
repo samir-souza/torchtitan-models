@@ -146,7 +146,7 @@ def test_explicit_gdn_backward_matches_autograd():
 
     from torchtitan_models.models.qwen3_5.model import gdn_bwd
     from torchtitan_models.models.qwen3_5.model.gdn import l2norm
-    from torchtitan_models.models.qwen3_5.model.gdn_nki import reference_fwd
+    from torchtitan_models.models.qwen3_5.kernels.gdn_nki import reference_fwd
 
     gen = torch.Generator().manual_seed(0)
     b, hk, hv, s, d = 1, 2, 4, 256, 32

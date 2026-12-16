@@ -142,11 +142,11 @@ batches and capacity 2.0, step 2 failed (1 GiB embedding / head gathers) althoug
 
 ## NKI GDN kernels (``QWEN35_GDN_KERNEL=nki``)
 
-``model/gdn_nki.py``: the GDN core as a torch custom op (``qwen35::gdn_cte_fwd``, torch-neuronx ``nki_op``).
+``kernels/gdn_nki.py``: the GDN core as a torch custom op (``qwen35::gdn_cte_fwd``, torch-neuronx ``nki_op``).
 - **Forward:** nkilib ``experimental/gdn/gdn_cte`` (Schur, 128-token chunks, bf16 operands, fp32 state, native
   GQA). Same result as the PyTorch rule at the bf16 floor (4.4e-3); 4.1 ms device time per 4096-token row
   (32 value heads), against ~105 ms for the compiled PyTorch chunked forward.
-- **Backward:** the NKI kernel ``model/nki_gdn_bwd.py::gdn_bwd`` (8.6 ms device time, 9.2 ms per call). It
+- **Backward:** the NKI kernel ``kernels/nki_gdn_bwd.py::gdn_bwd`` (8.6 ms device time, 9.2 ms per call). It
   implements ``model/gdn_bwd.py``, an explicit chunked backward that matches autograd to ~1e-6
   (``test_kernels.py``): a forward sweep keeps each chunk's start state on chip, then a reverse sweep carries
   ``dS``. Error vs that oracle: 2.4-2.9e-3 for dq, dk, dv, dg, dbeta.
@@ -176,7 +176,7 @@ workaround), which frees ~3 GB per core. Full model, 64 cores, 1024 x 4096 token
 
 ## NKI MoE dispatch / combine (``QWEN35_MOE_DISPATCH=nki``)
 
-``model/nki_moe_dispatch.py``: the static-capacity dispatch and combine as row gathers through slot maps built once
+``kernels/nki_moe_dispatch.py``: the static-capacity dispatch and combine as row gathers through slot maps built once
 per micro-step (``StaticRoutedExperts._slot_maps``: ``slot_TK`` [T, K] slot per assignment, ``slot_token`` [E * C]
 token per slot; a retained remat region, not recomputed). Four torch-neuronx ``nki_op`` kernels: dispatch
 (gather rows by ``slot_token``), combine (weighted sum of K gathered rows per token, fp32 accumulation on the PE /
@@ -239,6 +239,20 @@ time in a ``[rows, channels, time]`` layout with fp32 accumulation (the layout o
 The GDN half still scales badly with rows, so ``gdn_rows_per_call`` (``QWEN35_GDN_ROWS_PER_CALL``) runs it one row
 per compiled call while the MoE half and the attention layers keep the whole micro-batch (exact: the convolution
 and the recurrent state restart at each row). Full model, 4 rows per core: 12.24 s per micro-step (was 13.5 s).
+
+**Optimized GDN kernels** (``kernels/``). The GDN core runs three times per row (forward, recompute, backward);
+both kernels were latency-bound (sequential 128-token chunk recurrences of small 128x128 ops):
+- ``nki_gdn_fwd.gdn_fwd``: derived from nkilib's ``gdn_cte`` (Schur), same contract and bf16 rounding points
+  (matches it to ~1e-5, identical final state). Value heads sharing a key head share the q/k work; each block's
+  recurrence is emitted interleaved with the next block's independent work; one masked PSUM evacuation per merge
+  level. 4.11 -> 2.17 ms per call (B=1, Hk=16, Hv=32, S=4096, D=128). Own mask pack (``build_mask_pack``).
+- ``nki_gdn_bwd.gdn_bwd``: the reverse sweep reuses the forward sweep's M and A, lanes are pipelined (forward of
+  lane i+1 with the reverse of lane i), both state recurrences are affine chains (one matmul + fp32 update per
+  chunk). 8.58 -> 4.83 ms per call; same or lower error vs the oracle (dv / dbeta 2.4e-3 -> 1.7e-3).
+- Also, the convolution output reaches the kernel head-major (``RowInnerGDN.run_stages``), no ``[T, C]`` round trip.
+
+GDN half (one core, 1 row, fwd + bwd with recompute): 39.7 -> 32.1 ms. Full model, 4 rows per core: 11.31 s per
+micro-step; 1024 x 4096 tokens per step in 44.9 s.
 
 ## Performance plan
 

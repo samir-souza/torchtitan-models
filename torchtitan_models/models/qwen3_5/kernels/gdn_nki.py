@@ -1,6 +1,7 @@
-"""GDN core on Neuron through nkilib's chunked gated-delta-rule kernel (``nkilib.experimental.gdn.gdn_cte``).
+"""GDN core on Neuron through the chunked gated-delta-rule forward kernel ``kernels.nki_gdn_fwd.gdn_fwd`` (derived
+from nkilib's ``gdn_cte`` Schur variant, same contract and bf16 rounding points, 1.9x faster at the Qwen3.5 shape).
 
-``gdn_cte_fwd`` is a torch custom operator around the Schur variant of ``gdn_cte``:
+``gdn_cte_fwd`` is a torch custom operator around it:
 - 128-token chunks, bf16 matmul operands, fp32 recurrent state, native GQA (value head ``h`` reads key head
   ``h // (Hv / Hk)``, as ``repeat_interleave``), query scale applied on device, zero initial state;
 - q and k must arrive L2-normalized.
@@ -26,23 +27,24 @@ from torchtitan_models.models.qwen3_5.model.gdn import ChunkGDNKernel, gated_del
 @functools.cache
 def _nki():
     """(wrapped kernel, launch grid, mask-pack builder); imported lazily so CPU-only use needs no Neuron stack."""
-    from nkilib.experimental.gdn import build_mask_pack, gdn_cte
     from torch_neuronx.nki_hop import wrap_nki
     from torch_neuronx.utils import get_logical_neuron_cores
 
-    return wrap_nki(gdn_cte), (int(get_logical_neuron_cores()),), build_mask_pack
+    from torchtitan_models.models.qwen3_5.kernels.nki_gdn_fwd import build_mask_pack, gdn_fwd
+
+    return wrap_nki(gdn_fwd), (int(get_logical_neuron_cores()),), build_mask_pack
 
 
 def mask_pack() -> torch.Tensor:
-    """The constant fp32 mask planes the Schur forward kernel reads (built on the host)."""
-    from nkilib.experimental.gdn import build_mask_pack
+    """The constant fp32 mask planes the forward kernel (``kernels.nki_gdn_fwd``) reads (built on the host)."""
+    from torchtitan_models.models.qwen3_5.kernels.nki_gdn_fwd import build_mask_pack
 
     return torch.from_numpy(build_mask_pack())
 
 
 def bwd_mask_pack() -> torch.Tensor:
     """The constant fp32 mask planes the backward kernel reads (nkilib's planes + the backward's own)."""
-    from torchtitan_models.models.qwen3_5.model.nki_gdn_bwd import build_bwd_mask_pack
+    from torchtitan_models.models.qwen3_5.kernels.nki_gdn_bwd import build_bwd_mask_pack
 
     return torch.from_numpy(build_bwd_mask_pack())
 
@@ -93,7 +95,7 @@ def _setup_context(ctx, inputs, output):
 def _backward(ctx, grad_out):
     q, k, v, g, beta, bwd_mask = ctx.saved_tensors
     if q.device.type == "neuron":  # the NKI backward kernel (nki_gdn_bwd.gdn_bwd)
-        from torchtitan_models.models.qwen3_5.model.nki_gdn_bwd import gdn_backward_nki
+        from torchtitan_models.models.qwen3_5.kernels.nki_gdn_bwd import gdn_backward_nki
 
         grads = gdn_backward_nki(q, k, v, g, beta, grad_out, ctx.scale, mask_pack=bwd_mask)
     else:  # VJP of the PyTorch reference
@@ -131,6 +133,21 @@ class NkiGDNKernel(ChunkGDNKernel):
         if self.bwd_mask_pack.dtype != torch.float32 and self.bwd_mask_pack.device.type != "meta":
             self.bwd_mask_pack = bwd_mask_pack().to(self.bwd_mask_pack.device)
         return self
+
+    def forward_head_major(self, q_BHSK: torch.Tensor, k_BHSK: torch.Tensor, v_BHSV: torch.Tensor,
+                           g_BHS: torch.Tensor, beta_BHS: torch.Tensor) -> torch.Tensor:
+        """The GDN core on head-major inputs (un-normalized q / k), output ``[B, Hv, S, Dv]``: lets the caller hand
+        over the short convolution's ``[B, C, S]`` output without a round trip through ``[T, C]``."""
+        if q_BHSK.device.type != "neuron":  # chunked rule on token-major tensors
+            b, _, s, _ = q_BHSK.shape
+            tok = lambda x: x.transpose(1, 2).reshape(b * s, *x.shape[1:2], *x.shape[3:])  # noqa: E731
+            out = super().forward(tok(q_BHSK), tok(k_BHSK), tok(v_BHSV), tok(g_BHS), tok(beta_BHS))
+            return out.reshape(b, s, *out.shape[1:]).transpose(1, 2)
+        dtype = v_BHSV.dtype
+        q = l2norm(q_BHSK.float()).to(dtype).contiguous()
+        k = l2norm(k_BHSK.float()).to(dtype).contiguous()
+        return gdn_cte_fwd(q, k, v_BHSV.contiguous(), g_BHS.float().contiguous(), beta_BHS.float().contiguous(),
+                           self.mask_pack, self.bwd_mask_pack, q_BHSK.shape[-1] ** -0.5)
 
     def forward(self, xq_THK: torch.Tensor, xk_THK: torch.Tensor, xv_THV: torch.Tensor, g_TH: torch.Tensor,
                 beta_TH: torch.Tensor, *, cu_seqlens: torch.Tensor | None = None) -> torch.Tensor:

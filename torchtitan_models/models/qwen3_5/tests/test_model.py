@@ -97,3 +97,23 @@ def test_gdn_half_per_row_calls_match():
         whole = layer.attention(x, None)
         rows = _per_row_calls(layer.attention, S)(x, None)
     torch.testing.assert_close(rows, whole, rtol=1e-5, atol=1e-6)
+
+
+def test_head_major_gdn_stages_match():
+    """With the NKI kernel, ``RowInnerGDN.run_stages`` feeds the kernel head-major: same result as torchtitan's path
+    (on CPU the kernel's head-major entry runs the chunked rule)."""
+    from torchtitan.models.common.attention.gdn import InnerGDN
+
+    from torchtitan_models.models.qwen3_5.model.gdn import RowInnerGDN
+    from torchtitan_models.models.qwen3_5.model.model import _is_gdn_layer
+
+    m = _model(gdn_kernel="nki")
+    layer = next(layer for layer in m.layers.values() if _is_gdn_layer(layer))
+    inner = layer.attention.inner_attention
+    assert isinstance(inner, RowInnerGDN)
+    x = torch.randn(2 * S, layer.attention_norm.weight.shape[0])
+    with torch.no_grad():
+        new = layer.attention(x, None)
+        inner.run_stages = lambda *a, **k: InnerGDN.run_stages(inner, *a, **k)
+        old = layer.attention(x, None)
+    torch.testing.assert_close(new, old, rtol=1e-5, atol=1e-6)

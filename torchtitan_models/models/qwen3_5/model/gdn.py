@@ -172,10 +172,41 @@ class RowInnerGDN(InnerGDN):
         # conv1d through a [B, C, S] layout at ~20x the elementwise cost: at 4 rows it was the largest VectorE item of
         # the GDN half (62 of 108 ms forward, 69 of 213 ms backward, plus GpSimd and spills).
         t, c = x_TC.shape
+        return self._short_convolution_BCS(x_TC, weight_C1W).transpose(1, 2).reshape(t, c)
+
+    def _short_convolution_BCS(self, x_TC: torch.Tensor, weight_C1W: torch.Tensor) -> torch.Tensor:
+        """``short_convolution`` with its output left in the ``[rows, channels, time]`` layout it is computed in."""
+        t, c = x_TC.shape
         w = weight_C1W.shape[-1]
         x_BCS = F.pad(x_TC.reshape(t // self.seq_len, self.seq_len, c).transpose(1, 2), [w - 1, 0])
         w_CW = weight_C1W.reshape(c, w).float()
         y = x_BCS[..., 0:self.seq_len].float() * w_CW[:, 0:1]
         for k in range(1, w):
             y = y + x_BCS[..., k:k + self.seq_len].float() * w_CW[:, k:k + 1]
-        return F.silu(y.to(x_TC.dtype)).transpose(1, 2).reshape(t, c)
+        return F.silu(y.to(x_TC.dtype))
+
+    def run_stages(self, query_TC, key_TC, value_TC, a_TH, b_TH, conv_q_weight_C1W, conv_k_weight_C1W,
+                   conv_v_weight_C1W, A_log_H, dt_bias_H, *, cu_seqlens, key_head_dim, value_head_dim, routing):
+        """torchtitan's stages; with the NKI kernel the convolution outputs go to the kernel head-major directly
+        (``[B, C, S]`` -> ``[B, H, S, D]``) instead of through ``[T, C]``: one transpose fewer per tensor and pass."""
+        from ..kernels.gdn_nki import NkiGDNKernel
+
+        if not isinstance(self.kernel, NkiGDNKernel) or cu_seqlens is not None or routing is not None:
+            return super().run_stages(query_TC, key_TC, value_TC, a_TH, b_TH, conv_q_weight_C1W, conv_k_weight_C1W,
+                                      conv_v_weight_C1W, A_log_H, dt_bias_H, cu_seqlens=cu_seqlens,
+                                      key_head_dim=key_head_dim, value_head_dim=value_head_dim, routing=routing)
+        t, s = query_TC.shape[0], self.seq_len
+        b = t // s
+
+        def heads(x_TC, w, d):  # [B, C, S] -> [B, H, S, D]
+            return self._short_convolution_BCS(x_TC, w).reshape(b, -1, d, s).transpose(2, 3)
+
+        def per_head(x_TH):  # [T, H] -> [B, H, S]
+            return x_TH.reshape(b, s, -1).transpose(1, 2)
+
+        g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
+        out = self.kernel.forward_head_major(heads(query_TC, conv_q_weight_C1W, key_head_dim),
+                                             heads(key_TC, conv_k_weight_C1W, key_head_dim),
+                                             heads(value_TC, conv_v_weight_C1W, value_head_dim),
+                                             per_head(g_TH), per_head(torch.sigmoid(b_TH)))
+        return out.transpose(1, 2).reshape(t, *out.shape[1::2])

@@ -27,7 +27,7 @@ from torchtitan.models.common.vision_encoder import VisionAttention
 from torchtitan.models.qwen3_5 import flavors as tt_flavors
 
 from torchtitan_models.models.qwen3_5.model.gdn import ChunkGDNKernel, RowInnerGDN
-from torchtitan_models.models.qwen3_5.model.gdn_nki import NkiGDNKernel
+from torchtitan_models.models.qwen3_5.kernels.gdn_nki import NkiGDNKernel
 from torchtitan_models.models.qwen3_5.model.model import Qwen35TrnModel
 from torchtitan_models.models.qwen3_5.model.moe import StaticRoutedExperts
 from torchtitan_models.models.qwen3_5.model.vision import ImageSDPA, RowVisionEncoder
