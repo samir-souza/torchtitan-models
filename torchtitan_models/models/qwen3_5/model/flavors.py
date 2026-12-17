@@ -20,13 +20,13 @@ import dataclasses
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common import Linear
-from torchtitan.models.common.attention.gdn import InnerGDN
+from torchtitan.models.common.attention.gdn import GDN, InnerGDN
 from torchtitan.models.common.moe.moe import RoutedExperts, TokenChoiceTopKRouter
 from torchtitan.models.common.nn_modules import GELU
 from torchtitan.models.common.vision_encoder import VisionAttention
 from torchtitan.models.qwen3_5 import flavors as tt_flavors
 
-from torchtitan_models.models.qwen3_5.model.gdn import ChunkGDNKernel, RowInnerGDN
+from torchtitan_models.models.qwen3_5.model.gdn import ChunkGDNKernel, RowGDN, RowInnerGDN
 from torchtitan_models.models.qwen3_5.kernels.gdn_nki import NkiGDNKernel
 from torchtitan_models.models.qwen3_5.model.model import Qwen35TrnModel
 from torchtitan_models.models.qwen3_5.model.moe import StaticRoutedExperts
@@ -62,7 +62,8 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
                        compile_backend: str = "neuron", gdn_kernel: str = "pytorch",
                        ep_ranks_per_token: float | None = None,
                        expert_kernel: str = "pytorch", dispatch_kernel: str = "pytorch",
-                       gdn_rows_per_call: int | None = None) -> Qwen35TrnModel.Config:
+                       gdn_rows_per_call: int | None = None, ep_chunks: int = 1,
+                       gdn_epilogue: bool = False) -> Qwen35TrnModel.Config:
     parallelism = parallelism or ParallelismConfig()
     for name in ("tensor_parallel_degree", "context_parallel_degree", "pipeline_parallel_degree"):
         if getattr(parallelism, name, 1) not in (1, -1):
@@ -77,11 +78,12 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
     if gdn_kernel not in kernels:
         raise ValueError(f"gdn_kernel must be one of {sorted(kernels)}, got {gdn_kernel!r}")
     kernel_cls = kernels[gdn_kernel]
+    _replace_all(cfg, GDN.Config, lambda old: RowGDN.Config(**_fields(old), fused_epilogue=gdn_epilogue))
     n_gdn = _replace_all(cfg, InnerGDN.Config, lambda old: RowInnerGDN.Config(
         **{**_fields(old), "kernel": kernel_cls.Config(seq_len=seq_len, chunk_size=gdn_chunk,
                                                        **_fields(old.kernel))}, seq_len=seq_len))
     n_exp = _replace_all(cfg, RoutedExperts.Config, lambda old: StaticRoutedExperts.Config(
-        **_fields(old), capacity_factor=capacity_factor, ep_ranks_per_token=ep_ranks_per_token,
+        **_fields(old), capacity_factor=capacity_factor, ep_ranks_per_token=ep_ranks_per_token, ep_chunks=ep_chunks,
         expert_kernel=expert_kernel, dispatch_kernel=dispatch_kernel))
     text_attn = [layer.attention for layer in cfg.layers if hasattr(layer.attention, "inner_attention")
                  and not isinstance(layer.attention.inner_attention, RowInnerGDN.Config)]

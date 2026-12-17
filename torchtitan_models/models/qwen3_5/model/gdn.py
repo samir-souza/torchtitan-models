@@ -27,7 +27,9 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from torchtitan.models.common.attention.gdn import GDNKernel, InnerGDN
+import torch_remat as remat
+from torchtitan.models.common.attention.gdn import GDN, GDNKernel, InnerGDN, local_head_split
+from torchtitan.models.common.linear import maybe_gather_tp_input
 from torchtitan.models.common.attention.linear_attention import LinearAttentionMetadata
 
 
@@ -163,6 +165,7 @@ class RowInnerGDN(InnerGDN):
         torch.nn.Module.__init__(self)  # InnerGDN.__init__ only checks for attn-gym before building the kernel
         self.kernel = config.kernel.build()
         self.seq_len = config.seq_len
+        self.fused_epilogue = False  # set by RowGDN: on the NKI path, return the core output head-major
 
     def short_convolution(self, x_TC: torch.Tensor, weight_C1W: torch.Tensor, initial_state=None, *,
                           cu_seqlens=None, routing=None) -> torch.Tensor:
@@ -207,6 +210,8 @@ class RowInnerGDN(InnerGDN):
                                             conv_k_weight_C1W, conv_v_weight_C1W, A_log_H, dt_bias_H, seq_len=s,
                                             key_head_dim=key_head_dim, value_head_dim=value_head_dim)
             out = gdn_cte_fwd(q, k, v, g, beta, self.kernel.mask_pack, self.kernel.bwd_mask_pack, key_head_dim ** -0.5)
+            if self.fused_epilogue:  # RowGDN applies the fused gated-norm epilogue to the head-major output
+                return out
             return out.transpose(1, 2).reshape(t, *out.shape[1::2])
 
         def heads(x_TC, w, d):  # [B, C, S] -> [B, H, S, D]
@@ -221,3 +226,52 @@ class RowInnerGDN(InnerGDN):
                                              heads(value_TC, conv_v_weight_C1W, value_head_dim),
                                              per_head(g_TH), per_head(torch.sigmoid(b_TH)))
         return out.transpose(1, 2).reshape(t, *out.shape[1::2])
+
+
+
+class RowGDN(GDN):
+    """torchtitan's ``GDN`` layer whose gated RMSNorm runs as the fused NKI epilogue (``kernels.nki_gdn_epilogue``)
+    when the inner attention takes the NKI path on Neuron: the GDN core output stays head-major
+    ``[B, Hv, S, V]`` and the epilogue writes the token-major ``out_proj`` input (rms-norm over V, weight,
+    silu(z), in one forward and one backward kernel). Elsewhere it is torchtitan's forward unchanged.
+    Same parameters and state-dict keys as ``GDN``."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(GDN.Config):
+        fused_epilogue: bool = True
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        from torchtitan.models.common.activation import SiLU
+
+        fused = config.fused_epilogue and isinstance(self.inner_attention, RowInnerGDN)
+        if fused and not isinstance(self.norm.activation_fn, SiLU):
+            raise ValueError("the fused GDN epilogue implements a SiLU gate")
+        if fused:
+            self.inner_attention.fused_epilogue = True
+
+    def forward(self, x_TD: torch.Tensor, attention_metadata: LinearAttentionMetadata | None = None) -> torch.Tensor:
+        x_TD = maybe_gather_tp_input(self, x_TD)
+        num_tokens = x_TD.shape[0]
+        query_TC = self.in_proj_q(x_TD)
+        key_TC = self.in_proj_k(x_TD)
+        value_TC = self.in_proj_v(x_TD)
+        gate_TC = self.in_proj_z(x_TD)
+        a_TH = self.in_proj_a(x_TD)
+        b_TH = self.in_proj_b(x_TD)
+        output = remat.region(
+            self.inner_attention,
+            self.remat_region_name("inner_attention"),
+            recompute=self.remat_should_recompute("inner_attention"),
+        )(query_TC, key_TC, value_TC, a_TH, b_TH, self.conv_q.weight, self.conv_k.weight, self.conv_v.weight,
+          self.A_log, self.dt_bias, key_head_dim=self.key_head_dim, value_head_dim=self.value_head_dim,
+          attention_metadata=attention_metadata)
+        if output.dim() == 4:  # head-major core output (fused epilogue path)
+            from ..kernels.nki_gdn_epilogue import gdn_epilogue
+
+            remat.recompute_needs_tensor(output, gate_TC)
+            return self.out_proj(gdn_epilogue(output, gate_TC, self.norm.weight, eps=self.norm.eps))
+        gate_THV = local_head_split(gate_TC, self.value_head_dim, cp_shard_dim=0)
+        remat.recompute_needs_tensor(output, gate_THV)
+        output = self.norm(output, gate_THV)
+        return self.out_proj(output.reshape(num_tokens, -1))

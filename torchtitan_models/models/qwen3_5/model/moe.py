@@ -36,8 +36,8 @@ def blocked_cumsum(x: torch.Tensor, block: int = 128) -> torch.Tensor:
     n = x.shape[0]
     pad = (-n) % block
     xb = torch.nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, pad)).view(-1, block, *x.shape[1:])
-    local = xb.cumsum(1)
-    offsets = local[:, -1].cumsum(0) - local[:, -1]
+    local = xb.cumsum(1, dtype=x.dtype)
+    offsets = local[:, -1].cumsum(0, dtype=x.dtype) - local[:, -1]
     return (local + offsets[:, None]).reshape(-1, *x.shape[1:])[:n]
 
 
@@ -59,13 +59,22 @@ class StaticRoutedExperts(RoutedExperts):
         sizes the per-rank-pair capacity ``ceil(T * value / P * capacity_factor)`` (overflow pairs are dropped).
         ``None``: one copy per (token, expert) (``_experts_ep``). Under contiguous routing (e.g. a round-robin gate
         over consecutive experts) this is ``K / experts-per-rank`` rounded up; under learned routing close to ``K``."""
+        ep_chunks: int = 1
+        """NKI one-copy-per-destination path: split the micro-batch's tokens into this many independent chunks
+        (dispatch -> all-to-all -> experts -> all-to-all -> collect each), so the compiled graph can overlap one
+        chunk's all-to-alls with another chunk's compute. The token count must divide by it."""
         dispatch_kernel: str = "pytorch"
         """``pytorch``: indexed copy into the slot buffer and indexed add back (lowered onto GpSimd, the slowest part
         of the compiled MoE backward); ``nki``: the indirect-DMA dispatch / combine kernels (``nki_moe_dispatch``)
-        on Neuron tensors, with gathers in both directions (PyTorch references elsewhere)."""
+        on Neuron tensors, with gathers in both directions (PyTorch references elsewhere). With expert parallelism
+        and ``ep_ranks_per_token``, when every local expert can take every received pair (``E_l`` experts x
+        ``P * capacity`` slots >= the ``P * Cr`` received pairs, e.g. capacity factor 1 under the fake balanced gate)
+        the receiver needs no slot map: its experts run as one dense MLP over the received pairs
+        (``_experts_pair_slots``)."""
         expert_kernel: str = "pytorch"
         """``pytorch``: batched einsums; ``nki``: the NKI SwiGLU expert-MLP kernels (``nki_experts.expert_mlp_nki``,
-        forward + backward) on Neuron tensors with a SwiGLU activation (einsums elsewhere)."""
+        forward + backward) on Neuron tensors with a SwiGLU activation (einsums elsewhere). Not used by the
+        pair-slot receiver (``_experts_pair_slots``: dense matmuls, faster there)."""
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -74,6 +83,9 @@ class StaticRoutedExperts(RoutedExperts):
         self.last_dropped = 0
         self.ep_group = None  # set by Qwen35TrnModel.parallelize when expert parallelism is on
         self.ep_ranks_per_token = config.ep_ranks_per_token
+        if config.ep_chunks < 1:
+            raise ValueError(f"ep_chunks must be >= 1, got {config.ep_chunks}")
+        self.ep_chunks = config.ep_chunks
         if config.dispatch_kernel not in ("pytorch", "nki"):
             raise ValueError(f"dispatch_kernel must be pytorch or nki, got {config.dispatch_kernel!r}")
         self.dispatch_kernel = config.dispatch_kernel
@@ -164,26 +176,73 @@ class StaticRoutedExperts(RoutedExperts):
         * ``local_NL`` / ``src_NL``: the token's assignments on that rank, valid ones first, as local expert ids
           (``el`` = none) and as the positions ``0 .. K-1`` they come from (to gather their scores); ``kl`` columns.
         """
+        return tuple(m.long() for m in self._pair_assign(ids_TK, el, p, cr, kl)[:3])
+
+    def _pair_assign(self, ids_TK: torch.Tensor, el: int, p: int, cr: int, kl: int, with_local: bool = True):
+        """``_pair_slots`` (int32 maps) plus ``count_P`` [P] int32: pairs kept per destination rank (its rows
+        ``0 .. count - 1`` of the send buffer are used, the rest are empty), and ``offsets`` [ceil(T / 128), P] fp32:
+        pairs per destination from the tokens before each 128-token block.
+
+        Lowering for Neuron (the integer version ran ~2.4 ms, mostly on GpSimd): a token sends at most one pair to a
+        rank, so a pair's slot is the number of earlier TOKENS sending to that rank: an exclusive cumsum over the T
+        tokens of the [T, P] "sends to rank" mask (not over the T * K assignments), computed as small-integer
+        matmuls (exact: 0/1 inputs, block sums <= 128 in bf16, block offsets in fp32) in a [token % 128, token //
+        128] layout so that the matmul contracts over 128 tokens. Small integers are carried in float (exact) so the
+        elementwise work runs on Vector / Scalar. No sort: a token's valid local experts on a rank are placed by
+        rank among themselves (ascending local id, as a stable sort puts them); unused columns get ``local = el``,
+        ``src = 0``. ``with_local=False``: ``local_NL`` / ``src_NL`` are not computed (None)."""
         t, k = ids_TK.shape
-        rank_TK = ids_TK // el
+        dev = ids_TK.device
+        f32 = torch.float32
+        blk = 128
+        nb = -(-t // blk)
+        ids = ids_TK.to(torch.int32)
+        rank_TK = torch.div(ids, el, rounding_mode="trunc")                       # ids >= 0
+        lid_TK = ids - rank_TK * el
         same = rank_TK[:, :, None] == rank_TK[:, None, :]                         # [T, K, K]: same destination
         first_TK = ~torch.tril(same, -1).any(-1)                                   # no earlier slot to that rank
-        onehot = torch.nn.functional.one_hot(rank_TK.reshape(-1), p).to(torch.int32) * first_TK.reshape(-1, 1)
-        slot_N = (blocked_cumsum(onehot) * onehot).sum(-1) - 1                     # rank of the pair within its rank
-        keep = first_TK.reshape(-1) & (slot_N < cr)
-        dest_N = torch.where(keep, rank_TK.reshape(-1) * cr + slot_N, p * cr)
+        # [token % 128, token // 128, K] layout (tokens padded to whole blocks with rank -1: no pairs)
+        rank_f = torch.nn.functional.pad(rank_TK.to(f32), (0, 0, 0, nb * blk - t), value=-1.0)
+        rank_IBK = rank_f.view(nb, blk, k).transpose(0, 1)
+        onehot = rank_IBK[..., None] == torch.arange(p, dtype=f32, device=dev)         # [128, nb, K, P]
+        sends = onehot.any(2).to(torch.bfloat16)                                   # [128, nb, P]: token -> rank
+        tril = torch.ones(blk, blk, dtype=torch.bfloat16, device=dev).tril()
+        incl = (tril @ sends.reshape(blk, nb * p)).view(blk, nb, p).to(f32)        # within-block inclusive cumsum
+        totals = incl[-1]                                                          # [nb, P] pairs per block
+        offsets = torch.ones(nb, nb, dtype=f32, device=dev).tril(-1) @ totals      # exclusive over blocks
+        before = incl - sends.to(f32) + offsets                                    # earlier tokens -> rank
+        slot_IBK = (onehot * before[:, :, None, :]).sum(-1)                        # [128, nb, K]
+        slot_TK = slot_IBK.transpose(0, 1).reshape(nb * blk, k)[:t]
+        count_P = (offsets[-1] + totals[-1]).clamp(max=cr).to(torch.int32)
+        keep = first_TK & (slot_TK < cr)
+        dest_N = torch.where(keep, rank_TK * cr + slot_TK.to(torch.int32), p * cr).reshape(-1)
         if not torch.compiler.is_compiling():
-            self.last_dropped = int((first_TK.reshape(-1) & ~keep).sum())        # dropped (token, rank) pairs
-        local_TKK = torch.where(same, (ids_TK % el)[:, None, :], el)               # row: the token's experts there
-        local_sorted, src = local_TKK.sort(dim=-1, stable=True)                     # valid (< el) first
-        return dest_N, local_sorted[..., :kl].reshape(t * k, kl), src[..., :kl].reshape(t * k, kl)
+            self.last_dropped = int((first_TK & ~keep).sum())                    # dropped (token, rank) pairs
+        if not with_local:
+            return dest_N, None, None, count_P, offsets
+
+        # column of assignment j: its rank by local id among the token's experts on the same destination
+        lid_f = lid_TK.to(f32)
+        pos_TK = (same & (lid_f[:, None, :] < lid_f[:, :, None])).sum(-1, dtype=f32)   # [T, j]
+        cols = torch.arange(kl, dtype=f32, device=dev)
+        sel = same[..., None] & (pos_TK[:, None, :, None] == cols)                  # [T, k, j, c]
+        local_NL = (sel * lid_f[:, None, :, None]).sum(2) + (~sel.any(2)) * float(el)
+        src_NL = (sel * torch.arange(k, dtype=f32, device=dev)[:, None]).sum(2)
+        return (dest_N, local_NL.reshape(t * k, kl).to(torch.int32), src_NL.reshape(t * k, kl).to(torch.int32),
+                count_P, offsets)
 
     def _recv_slots(self, local_ML: torch.Tensor, el: int, cap: int) -> torch.Tensor:
         """Receiver side: row of each (received pair, column) assignment in the ``[E_l * cap + 1]`` expert buffer."""
-        e_N = local_ML.reshape(-1)
-        onehot = torch.nn.functional.one_hot(e_N, el + 1)[:, :el].to(torch.int32)
-        slot_N = (blocked_cumsum(onehot) * onehot).sum(-1) - 1
-        return torch.where((e_N < el) & (slot_N < cap), e_N * cap + slot_N, el * cap)
+        return self._recv_assign(local_ML, el, cap)[0].long()
+
+    def _recv_assign(self, local_ML: torch.Tensor, el: int, cap: int):
+        """``_recv_slots`` (int32, flat) plus ``count_E`` [E_l] int32: slots used per local expert (rows
+        ``0 .. count - 1`` of its block)."""
+        e_N = local_ML.reshape(-1).to(torch.int32)
+        onehot = (e_N[:, None] == torch.arange(el, dtype=torch.int32, device=e_N.device)).to(torch.int32)
+        slot_N = (blocked_cumsum(onehot) * onehot).sum(-1, dtype=torch.int32) - 1
+        rdest = torch.where((e_N < el) & (slot_N < cap), e_N * cap + slot_N, el * cap)
+        return rdest, onehot.sum(0, dtype=torch.int32).clamp(max=cap)
 
     def _forward_ep_pairs(self, x_TD, scores_TK, ids_TK, w13, w2) -> torch.Tensor:
         """EP with one copy per (token, destination rank); see ``Config.ep_ranks_per_token``."""
@@ -236,32 +295,97 @@ class StaticRoutedExperts(RoutedExperts):
     def _pair_maps(self, ids_TK: torch.Tensor, el: int, p: int, cr: int, kl: int):
         """``_pair_slots`` plus the inverse maps the gather kernels need: ``dest_TK`` [T, K] int32 (pair row per
         assignment, ``P * Cr`` = carries nothing), ``pair_token`` [P * Cr] int32 (token of each pair row, ``T`` =
-        empty), ``pair_n`` [P * Cr] (carrying assignment, ``T * K`` = empty), ``local_NL``, ``src_NL``."""
+        empty), ``pair_n`` [P * Cr] int32 (carrying assignment, ``T * K`` = empty), ``local_NL``, ``src_NL`` (int32).
+        The inverse is an indirect-DMA scatter (``moe_scatter_index``; an XLA scatter of the T * K entries took
+        ~19 ms on GpSimd) whose unwritten rows are masked by the per-destination pair counts."""
+        from torchtitan_models.models.qwen3_5.kernels.nki_moe_dispatch import moe_scatter_index
+
         t, k = ids_TK.shape
-        dest_N, local_NL, src_NL = self._pair_slots(ids_TK, el, p, cr, kl)
-        pair_n = torch.full((p * cr + 1,), t * k, dtype=torch.int64, device=ids_TK.device).scatter(
-            0, dest_N, torch.arange(t * k, device=ids_TK.device))[:-1]
-        return dest_N.view(t, k).to(torch.int32), (pair_n // k).to(torch.int32), pair_n, local_NL, src_NL
+        dest_N, local_NL, src_NL, count_P, _ = self._pair_assign(ids_TK, el, p, cr, kl)
+        pair_n, pair_token = self._pair_inverse(dest_N, count_P, t, k, p, cr)
+        return dest_N.view(t, k), pair_token, pair_n, local_NL, src_NL
+
+    def _pair_dest(self, ids_TK: torch.Tensor, el: int, p: int, cr: int, kl: int):
+        """``_forward_nki_pairs``' retained maps: ``dest_N`` [T*K] (``_pair_assign``) and ``pair_token`` [P * Cr]
+        (``_pair_inverse``), int32."""
+        t, k = ids_TK.shape
+        dest_N, _, _, count_P, offsets = self._pair_assign(ids_TK, el, p, cr, kl, with_local=False)
+        # the inverse scatter in 4 independent parts of T / 4 tokens; a row's part from the block offsets
+        bounds = torch.stack([offsets[q * (t // 512)] for q in (1, 2, 3)]) if t % 512 == 0 else None
+        return dest_N, self._pair_inverse(dest_N, count_P, t, k, p, cr, bounds)[1]
+
+    @staticmethod
+    def _pair_meta(route_MK: torch.Tensor, el: int, cr: int, kl: int) -> torch.Tensor:
+        """Metadata of each pair row from its token's K expert ids, K scores and a 1 (``route_MK`` [P * Cr, 2K + 1]
+        fp32, zero rows for empty pairs): per column ``E_l - local id`` (0 = none) of the token's experts on the
+        row's destination rank (``row // Cr``), ascending local id (as ``_pair_slots``), then their scores.
+        Elementwise in pair-row space."""
+        m = route_MK.shape[0]
+        k = (route_MK.shape[1] - 1) // 2
+        dev = route_MK.device
+        ids, scores, used = route_MK[:, :k].detach(), route_MK[:, k:2 * k], route_MK[:, 2 * k:].detach() > 0
+        rank = torch.floor(ids / el)
+        lid = ids - rank * el
+        dest = torch.floor(torch.arange(m, dtype=torch.float32, device=dev) / cr)
+        on = (rank == dest[:, None]) & used                                               # [M, K] experts there
+        pos = (on[:, None, :] & (lid[:, None, :] < lid[:, :, None])).sum(-1, dtype=torch.float32)  # [M, K]
+        sel = on[..., None] & (pos[..., None] == torch.arange(kl, dtype=torch.float32, device=dev))  # [M, K, Kl]
+        enc = (sel * (el - lid)[..., None]).sum(1)
+        return torch.cat([enc, (sel * scores[..., None]).sum(1)], -1)
+
+    @staticmethod
+    def _pair_inverse(dest_N: torch.Tensor, count_P: torch.Tensor, t: int, k: int, p: int, cr: int,
+                      bounds: torch.Tensor | None = None):
+        """Inverse of ``dest_N``: ``pair_n`` [P * Cr] int32 (``T * K`` = empty row) and ``pair_token`` (``T`` =
+        empty), by an indirect-DMA scatter whose unwritten rows are masked by the per-destination counts.
+        ``bounds`` [3, P]: pairs per destination from the tokens before T/4, T/2, 3T/4: the scatter runs in 4
+        parts (``moe_scatter_index(n_parts=4)``) and row (j, s) is taken from the part its token is in."""
+        from torchtitan_models.models.qwen3_5.kernels.nki_moe_dispatch import moe_scatter_index
+
+        dev = dest_N.device
+        values = torch.arange(t * k, dtype=torch.int32, device=dev)
+        slots = torch.arange(cr, dtype=torch.int32, device=dev)
+        if bounds is None:
+            pair_n = moe_scatter_index(values, dest_N, p * cr)
+        else:
+            parts = moe_scatter_index(values, dest_N, p * cr, 4).view(4, p, cr)
+            part = (slots.to(torch.float32) >= bounds[:, :, None]).sum(0)                  # [P, Cr] in 0..3
+            pair_n = parts[0]
+            for q in range(1, 4):
+                pair_n = torch.where(part == q, parts[q], pair_n)
+            pair_n = pair_n.reshape(-1)
+        used = (slots < count_P[:, None]).reshape(-1)
+        pair_n = torch.where(used, pair_n, t * k)
+        return pair_n, torch.div(pair_n, k, rounding_mode="trunc")
 
     def _recv_maps(self, local_ML: torch.Tensor, el: int, cap: int):
         """``_recv_slots`` as ``rdest_ML`` [M, Kl] int32 (expert slot per received (pair, column), ``E_l * cap`` =
-        none) plus its inverse ``slot_pair`` [E_l * cap] int32 (received pair of each slot, ``M`` = empty)."""
+        none) plus its inverse ``slot_pair`` [E_l * cap] int32 (received pair of each slot, ``M`` = empty) and
+        ``slot_n`` [E_l * cap] int32 (received (pair, column) of each slot, ``M * Kl`` = empty)."""
+        from torchtitan_models.models.qwen3_5.kernels.nki_moe_dispatch import moe_scatter_index
+
         m, kl = local_ML.shape
-        rdest = self._recv_slots(local_ML, el, cap)
-        slot_n = torch.full((el * cap + 1,), m * kl, dtype=torch.int64, device=local_ML.device).scatter(
-            0, rdest, torch.arange(m * kl, device=local_ML.device))[:-1]
-        return rdest.view(m, kl).to(torch.int32), (slot_n // kl).to(torch.int32)
+        rdest, count_E = self._recv_assign(local_ML, el, cap)
+        dev = local_ML.device
+        slot_n = moe_scatter_index(torch.arange(m * kl, dtype=torch.int32, device=dev), rdest, el * cap)
+        used = (torch.arange(cap, dtype=torch.int32, device=dev) < count_E[:, None]).reshape(-1)
+        slot_n = torch.where(used, slot_n, m * kl)
+        return rdest.view(m, kl), slot_n // kl, slot_n
 
     def _forward_nki_pairs(self, x_TD, scores_TK, ids_TK) -> torch.Tensor:
         """``_forward_ep_pairs`` with the NKI gather kernels: every indexed copy is a row gather through a slot map
         built once per micro-step (send = dispatch, receiver slots = dispatch, per-pair weighted sum = combine,
-        per-token sum of the returned pairs = collect). The metadata moves with a gather of [T*K, 2*Kl] fp32."""
+        per-token sum of the returned pairs = collect). Metadata per pair row: [P*Cr, 2*Kl] fp32, the local expert ids
+        sent as ``E_l - id`` (an empty pair row, gathered as zeros, decodes to "none") and the scores, selected per
+        column from the token's K scores gathered with the token rows (pair-row space: no [T*K]-row work per step)."""
         from torch.distributed._functional_collectives import all_to_all_single_autograd
 
         from torchtitan_models.models.qwen3_5.kernels.nki_moe_dispatch import (
             moe_collect_autograd,
             moe_combine_autograd,
+            moe_dispatch,
             moe_dispatch_autograd,
+            moe_dispatch_pair_autograd,
         )
 
         t, d = x_TD.shape
@@ -271,36 +395,82 @@ class StaticRoutedExperts(RoutedExperts):
         p, kl = e // el, min(k, el)
         cr = self._pair_capacity(t, p, 256 // math.gcd(256, p))   # P * Cr rows: a multiple of the kernels' 2 x 128
         cap = p * self.capacity(t, k)
-        dest_TK, pair_token, pair_n, local_NL, src_NL = remat.region(
-            lambda ids: self._pair_maps(ids, el, p, cr, kl), self.remat_region_name("pair_slots"),
-            recompute=False)(ids_TK)
-        remat.recompute_needs_tensor(dest_TK, pair_token, pair_n, local_NL, src_NL)
+        m = p * cr
+        if cap >= m:   # pair-slot experts: weights in [contraction, out] layout, transposed first (off the path)
+            f = w13.shape[2]
+            w13_t = w13.reshape(el * 2 * f, d).t().contiguous()                               # [D, E_l * 2F]
+            w2_t = w2.permute(0, 2, 1).reshape(el * f, d)                                     # [E_l * F, D]
+        # retained (computed once per micro-step, kept for the backward): the pair maps
+        dest_N, pair_token = remat.region(lambda ids: self._pair_dest(ids, el, p, cr, kl),
+                                          self.remat_region_name("pair_slots"), recompute=False)(ids_TK)
+        remat.recompute_needs_tensor(dest_N, pair_token)
+        dest_TK = dest_N.view(t, k)
         dt = w13.dtype
-        send_x = moe_dispatch_autograd(x_TD.to(dt).contiguous(), pair_token, dest_TK)          # [P * Cr, D]
-        score_NL = scores_TK.to(torch.float32).repeat_interleave(k, 0).gather(1, src_NL)
-        score_NL = torch.where(local_NL < el, score_NL, 0.0)
-        meta_N = torch.cat([local_NL.to(torch.float32), score_NL], -1)                         # [T*K, 2*Kl]
-        empty = torch.cat([meta_N.new_full((1, kl), float(el)), meta_N.new_zeros(1, kl)], -1)
-        send_meta = torch.cat([meta_N, empty])[pair_n]
+        # one kernel: the token rows [P * Cr, D] and the token's K expert ids, K scores and a 1 (row used) per pair row
+        f32 = torch.float32
+        route_TK = torch.cat([ids_TK.to(f32), scores_TK.to(f32), x_TD.new_ones(t, 1, dtype=f32)], -1)  # ids exact
+        send_x, route_MK = moe_dispatch_pair_autograd(x_TD.to(dt).contiguous(), pair_token, dest_TK,
+                                                      route_TK.contiguous())
+        send_meta = self._pair_meta(route_MK, el, cr, kl)                                       # [P * Cr, 2*Kl]
         recv_x = all_to_all_single_autograd(send_x, None, None, self.ep_group)
         recv_meta = all_to_all_single_autograd(send_meta, None, None, self.ep_group)
-        local_ML = recv_meta[:, :kl].detach().round().to(torch.int64).clamp(0, el)
-        rscore_ML = recv_meta[:, kl:].contiguous()
-        rdest_ML, slot_pair = remat.region(lambda lm: self._recv_maps(lm, el, cap),
-                                           self.remat_region_name("recv_slots"), recompute=False)(local_ML)
-        remat.recompute_needs_tensor(rdest_ML, slot_pair)
-        x_local = moe_dispatch_autograd(recv_x.contiguous(), slot_pair, rdest_ML).view(el, cap, d)
-        y_local = self._experts(x_local, w13, w2)
-        y_pair = moe_combine_autograd(y_local.reshape(el * cap, d).contiguous(), rscore_ML, rdest_ML, slot_pair)
+        if cap >= m:
+            y_pair = self._experts_pair_slots(recv_x, recv_meta, w13_t, w2_t, el)
+        else:
+            local_ML = (el - recv_meta[:, :kl].detach()).round().clamp(0, el).to(torch.int32)
+            rscore_ML = recv_meta[:, kl:].contiguous()
+            rdest_ML, slot_pair, slot_n = remat.region(lambda lm: self._recv_maps(lm, el, cap),
+                                                       self.remat_region_name("recv_slots"), recompute=False)(local_ML)
+            remat.recompute_needs_tensor(rdest_ML, slot_pair, slot_n)
+            x_local = moe_dispatch_autograd(recv_x.contiguous(), slot_pair, rdest_ML).view(el, cap, d)
+            y_local = self._experts(x_local, w13, w2)
+            # slot-major scores for the combine backward: a row gather (an XLA scatter of the M * Kl scores is slow)
+            s_slot = moe_dispatch(rscore_ML.detach().reshape(-1, 1), slot_n).view(-1)
+            y_pair = moe_combine_autograd(y_local.reshape(el * cap, d).contiguous(), rscore_ML, rdest_ML, slot_pair,
+                                          s_slot)
         back = all_to_all_single_autograd(y_pair.to(dt), None, None, self.ep_group)            # [P * Cr, D]
         return moe_collect_autograd(back.contiguous(), dest_TK, pair_token).to(x_TD.dtype)
+
+    def _experts_pair_slots(self, recv_x: torch.Tensor, recv_meta: torch.Tensor, w13_t: torch.Tensor,
+                            w2_t: torch.Tensor, el: int) -> torch.Tensor:
+        """Receiver side when every local expert can take every received pair (``cap >= M``: neither layout drops
+        anything): the score-weighted sum over the local experts of each received pair, without slot maps or
+        gathers. With ``S[m, e]`` the pair's score for local expert e (0 if not routed there),
+
+            y_pair[m] = sum_e S[m, e] * expert_e(x[m]) = [S * h_1 | ... | S * h_El](x[m]) @ [w2_1 | ... | w2_El]^T
+
+        so the experts are one dense MLP over the received pairs: gate / up of all local experts in one matmul
+        (contraction D, E_l * 2F outputs), the score applied to the hidden state, and down projection + combine in
+        one matmul (contraction E_l * F, fp32 accumulation). Unrouted (pair, expert) rows have S = 0: zero
+        contribution forward, zero hidden gradient backward (no dx / dw contribution), as in the compact layout.
+        Numerics: the score multiplies the bf16 hidden state (rounded to bf16 unless it is a power of two) instead
+        of the bf16 expert output, and the expert sum is accumulated in fp32 before one rounding (bf16 level).
+        ``recv_meta`` [M, 2 Kl]: per column ``E_l - local id`` (fp32) then the score; decoded after the gate / up
+        matmul is issued (it only needs ``recv_x``). ``w13_t`` [D, E_l * 2F] = w13 as [E_l * 2F, D] transposed,
+        ``w2_t`` [E_l * F, D] = [w2_1 | ... | w2_El]^T."""
+        f = w2_t.shape[0] // el
+        m, kl = recv_x.shape[0], recv_meta.shape[1] // 2
+        gu = recv_x @ w13_t                                                               # [M, E_l * 2F]
+        local_ML = (el - recv_meta[:, :kl].detach()).round().clamp(0, el)
+        match = local_ML[:, :, None] == torch.arange(el, dtype=local_ML.dtype, device=local_ML.device)  # [M, Kl, E_l]
+        s_ME = (match * recv_meta[:, kl:, None]).sum(1)                                   # [M, E_l] fp32
+        gate, up = gu.view(m, el, 2, f).unbind(2)                                         # backward: a stack
+        h = self.activation_fn._activation_fn(gate, up)                                   # [M, E_l, F]
+        hs = (h * s_ME[:, :, None]).to(h.dtype)
+        return hs.reshape(m, el * f) @ w2_t                                               # [M, D]
 
     def forward(self, x_TD: torch.Tensor, topk_scores_TK: torch.Tensor, topk_expert_ids_TK: torch.Tensor,
                 num_local_tokens_per_expert_E: torch.Tensor, *, padding_mask_T: torch.Tensor | None = None) -> torch.Tensor:
         del num_local_tokens_per_expert_E, padding_mask_T
         if self.dispatch_kernel == "nki" and x_TD.device.type == "neuron":
             if self.ep_group is not None and self.ep_ranks_per_token is not None:
-                return self._forward_nki_pairs(x_TD, topk_scores_TK, topk_expert_ids_TK)
+                n = self.ep_chunks
+                if n == 1:
+                    return self._forward_nki_pairs(x_TD, topk_scores_TK, topk_expert_ids_TK)
+                if x_TD.shape[0] % n:
+                    raise ValueError(f"{x_TD.shape[0]} tokens do not split into ep_chunks={n}")
+                return torch.cat([self._forward_nki_pairs(x, s, i) for x, s, i in
+                                  zip(x_TD.chunk(n), topk_scores_TK.chunk(n), topk_expert_ids_TK.chunk(n))])
             return self._forward_nki_dispatch(x_TD, topk_scores_TK, topk_expert_ids_TK)
         if self.ep_group is not None and self.ep_ranks_per_token is not None:
             return self._forward_ep_pairs(x_TD, topk_scores_TK, topk_expert_ids_TK, _local(self.w13.weight),

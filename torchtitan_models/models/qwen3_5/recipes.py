@@ -21,8 +21,12 @@ Environment knobs (defaults in brackets):
                         token; sizes the per-rank-pair capacity); unset = once per (token, expert)  [unset]
   QWEN35_MOE_DISPATCH   pytorch (indexed copy / add) | nki (indirect-DMA dispatch / combine kernels)  [pytorch]
   QWEN35_MOE_KERNEL     pytorch (einsums) | nki (NKI SwiGLU expert-MLP kernels)  [pytorch]
+  QWEN35_MOE_CHUNKS     NKI one-copy EP path: independent token chunks per MoE call, for all-to-all / compute
+                        overlap (no full-model gain measured at 2 or 4)  [1]
+  QWEN35_GDN_EPILOGUE   NKI GDN path: fused gated-RMSNorm epilogue (kernels.nki_gdn_epilogue; faster alone, no
+                        full-model gain measured and coarser bf16 rounding)  [0]
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
-  QWEN35_GDN_KERNEL     pytorch (chunked rule) | nki (nkilib gdn_cte forward)  [pytorch]
+  QWEN35_GDN_KERNEL     pytorch (chunked rule) | nki (NKI prologue + GDN forward / backward, kernels/)  [pytorch]
   QWEN35_COMPILE_MODE   none | blocks | sublayers (attention and MoE halves compiled separately)  [blocks]
   QWEN35_GDN_ROWS_PER_CALL  sublayers: rows per compiled call of the GDN half (unset = the whole micro-batch)  [unset]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
@@ -123,6 +127,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
                                ep_ranks_per_token=_optional_float("QWEN35_EP_RANKS_PER_TOKEN"),
                                expert_kernel=env("QWEN35_MOE_KERNEL", "pytorch"),
                                dispatch_kernel=env("QWEN35_MOE_DISPATCH", "pytorch"),
+                               ep_chunks=env("QWEN35_MOE_CHUNKS", 1), gdn_epilogue=env("QWEN35_GDN_EPILOGUE", False),
                                compile_mode=compile_mode, gdn_rows_per_call=_optional_int("QWEN35_GDN_ROWS_PER_CALL"))
     checkpointer = None
     if pretrained or save_every > 0:

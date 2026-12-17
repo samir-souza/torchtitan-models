@@ -1,15 +1,17 @@
 # torchtitan-models
 
 Native [torchtitan](https://github.com/pytorch/torchtitan) ports of robot foundation models
-(vision-language-action, VLA) and vision-language models, with shared datasets, training tooling and
-evaluation harnesses (closed-loop LIBERO simulation for the VLAs, held-out VQA for the VLMs). Everything here was developed and validated on AWS Trainium2 (`torch_neuronx`,
+(vision-language-action, VLA), vision-language models and a large mixture-of-experts language model, with
+shared datasets, training tooling and evaluation harnesses (closed-loop LIBERO simulation for the VLAs,
+held-out VQA for the VLMs). Everything here was developed and validated on AWS Trainium2 (`torch_neuronx`,
 trn2.48xlarge, 64 NeuronCores). The models are native torchtitan code, not wrappers around
 `transformers`: `BaseModel` / `Module.Config` modules with `param_init`, flavors, a `StateDictAdapter`
 for the released checkpoints, FSDP2 and `torch.compile` regions.
 
 Each port is checked against its original implementation: data pipeline, every block, loss,
-gradients and sampled actions. It is then fine-tuned on LIBERO-10 with the authors' published recipe
-and evaluated in the LIBERO simulator against the authors' released checkpoint where one exists.
+gradients and sampled actions. The VLAs are then fine-tuned on LIBERO-10 with the authors' published recipe
+and evaluated in the LIBERO simulator against the authors' released checkpoint where one exists; the
+language model is optimized for pretraining throughput with NKI kernels.
 
 ## Models
 
@@ -19,6 +21,7 @@ and evaluated in the LIBERO simulator against the authors' released checkpoint w
 | NVIDIA Isaac **GR00T N1.6** (3B) | [`models/gr00t_n1_6`](torchtitan_models/models/gr00t_n1_6/README.md) | Isaac-GR00T, branch `n1d6` | parity with NVIDIA's reported LIBERO-10 score |
 | Physical Intelligence **π0.5** (3.4B) | [`models/pi05`](torchtitan_models/models/pi05/README.md) | [openpi](https://github.com/Physical-Intelligence/openpi) | parity with openpi's LIBERO release |
 | Hugging Face **SmolVLM2** (256M) | [`models/smolvlm2`](torchtitan_models/models/smolvlm2/README.md) | [transformers](https://github.com/huggingface/transformers) `SmolVLMForConditionalGeneration` | logits / gradient parity; VQA fine-tune |
+| Alibaba **Qwen3.5-35B-A3B** (35B, 3B active, MoE + Gated DeltaNet) | [`models/qwen3_5`](torchtitan_models/models/qwen3_5/README.md) | torchtitan 0.4 Qwen3.5; [transformers](https://github.com/huggingface/transformers) `Qwen3_5Moe` | logits / gradient parity; 111k tokens/s pretraining on one trn2.48xlarge |
 
 ## Results: LIBERO-10 simulator success
 
@@ -44,6 +47,16 @@ Notes:
 - **π0.5:** openpi trains on all four LIBERO suites; this repo fine-tunes on LIBERO-10 only, the
   same data as the GR00T N1.7 fine-tune.
 
+## Results: Qwen3.5-35B-A3B pretraining throughput
+
+One trn2.48xlarge (64 NeuronCores), sequences of 4096 tokens, 1024 sequences (4.2M tokens) per optimizer step,
+4 sequences per core per micro-step, bf16 weights / gradients / Adam state, full activation recompute, random
+weights, synthetic tokens and balanced expert routing: **37.8 s per step, 111k tokens/s, 19.9 % MFU** (model
+FLOPs against 16 x 667 TFLOPS dense BF16). It comes from NKI kernels for the Gated DeltaNet layers (fused
+prologue, chunked recurrence forward and backward) and the MoE token dispatch, split compilation of the GDN
+layers, and the memory work that fits 4 sequences per core. Settings and the full optimization log:
+[`models/qwen3_5`](torchtitan_models/models/qwen3_5/README.md), [STATUS](torchtitan_models/models/qwen3_5/docs/STATUS.md).
+
 ## Layout
 
 ```
@@ -66,6 +79,8 @@ torchtitan_models/
     common/             modules shared by several ports (SigLIP vision tower)
     pi05/               same layout; reuses the shared SigLIP modules, trainer and eval harness
     smolvlm2/           multimodal decoder from torchtitan's Llama blocks + shared SigLIP; VQA eval
+    qwen3_5/            Qwen3.5-35B-A3B on torchtitan's Qwen3.5 model: Trainium seams, kernels/ (NKI GDN and
+                        MoE kernels), vocabulary-chunked loss, FineWeb continued-pretraining recipe
 requirements.txt        exact pip freeze of the training venv (Python 3.14, torch 2.14 + torch-neuronx 2.14.3)
 ```
 
@@ -103,6 +118,8 @@ mkdir -p assets/hf/pi05_libero_openpi_assets/assets/physical-intelligence/libero
 ```
 
 SmolVLM2: `hf HuggingFaceTB/SmolVLM2-256M-Video-Instruct SmolVLM2-256M-Video-Instruct`.
+Qwen3.5: `hf Qwen/Qwen3.5-35B-A3B-Base Qwen3.5-35B-A3B-Base` (only `*.json` and `merges.txt` when training from
+random weights).
 
 **3. Datasets** (LIBERO-10 in LeRobot v2 format, `IPEC-COMMUNITY/libero_10_no_noops_1.0.0_lerobot`;
 The Cauldron `cocoqa` + `tallyqa` for SmolVLM2):
@@ -134,6 +151,8 @@ NPROC=64 RETRIES=20 MODULE=torchtitan_models.models.pi05.recipes CONFIG=pi05_lib
     OUTPUT_DIR=outputs/pi05 bash torchtitan_models/scripts/train.sh
 NPROC=64 MODULE=torchtitan_models.models.smolvlm2.recipes CONFIG=smolvlm2_cauldron \
     OUTPUT_DIR=outputs/smolvlm2 bash torchtitan_models/scripts/train.sh
+NPROC=64 MODULE=torchtitan_models.models.qwen3_5.recipes CONFIG=qwen35_text_cpt \
+    OUTPUT_DIR=outputs/qwen35 bash torchtitan_models/scripts/train.sh   # + the settings in models/qwen3_5/README.md
 
 # closed-loop LIBERO-10 (policy servers on NeuronCores, simulator clients on CPU); SEEDS runs seeds in parallel
 CKPT=outputs/n17/checkpoint/step-18000  OUT=outputs/eval/n17.json  SEEDS="0 1 2 3 4" bash torchtitan_models/models/gr00t_n1_7/scripts/eval_libero.sh
@@ -180,4 +199,5 @@ against, the original implementations: [torchtitan](https://github.com/pytorch/t
 [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) (MIT) and
 [transformers](https://github.com/huggingface/transformers) (Apache-2.0). See [NOTICE](NOTICE). Model weights
 are not included and are governed by their own licenses: NVIDIA Open Model License for GR00T,
-Gemma terms for PaliGemma / π0.5, and Apache-2.0 for SmolVLM2.
+Gemma terms for PaliGemma / π0.5, and Apache-2.0 for SmolVLM2 and Qwen3.5. The Qwen3.5 GDN forward kernel
+(`models/qwen3_5/kernels/nki_gdn_fwd.py`) is derived from AWS's nkilib (Apache-2.0).

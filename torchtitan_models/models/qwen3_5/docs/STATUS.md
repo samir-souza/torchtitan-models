@@ -263,18 +263,42 @@ token-major. Before, these ops were the largest non-kernel cost of the GDN half 
 fwd + bwd with recompute): 32.1 -> 27.0 ms, errors vs CPU fp32 slightly lower. Loss: 2048-token chunks
 (``QWEN35_LOSS_CHUNKS=8`` at 4 rows) instead of 1024: 11.31 -> 11.06 s per micro-step.
 
+## MoE half, GDN epilogue, all-to-all overlap, attention (2026-12-17)
+
+**MoE half** (``StaticRoutedExperts._forward_nki_pairs``, ``kernels/nki_moe_dispatch.py``). A one-core harness of the
+training MoE half (4 local experts of 256, one copy per destination, all-to-alls replaced by identity) showed
+~37 of its 84 ms of device time per 4 rows in XLA scatters / gathers building the index maps (serial on GpSimd).
+Now: an NKI indirect-DMA scatter kernel (``moe_scatter_index``) and NKI row gathers for all index maps and metadata,
+int32 sort-free index math, and, when the receiver capacity covers every received pair (capacity 1.0 under
+balanced routing), a pair-slot receiver: no receiver slot maps, the 4 local experts as one dense MLP (gate / up
+in one matmul, the routing score applied to the hidden state, down projection + expert sum in one matmul, fp32
+accumulation). Other settings take the compact path. Harness: 84.1 -> 38.1 ms per 4 rows, gradients at the bf16
+level. Full model, 4 rows per core: 11.06 -> 8.72 s per micro-step (+2.4 GiB of device memory).
+
+**GDN epilogue** (``kernels/nki_gdn_epilogue.py``, ``RowGDN``, ``QWEN35_GDN_EPILOGUE``, off by default): the gated
+RMSNorm reading the GDN core's head-major output, as one NKI forward (0.22 ms per row) and backward (0.46 ms)
+instead of 1.56 + 1.40 ms compiled. GDN half on one core 27.0 -> 24.0 ms per row, but no gain in the full model and
+its bf16 intermediate rounding (3.4e-3 vs 1.7e-3 relative error) moves the loss curve more than the other kernels.
+
+**All-to-all overlap** (``QWEN35_MOE_CHUNKS``): inside one compiled graph neuronx-cc does overlap a collective with
+independent compute (8 ranks: all-to-all 3.9 ms + matmuls 2.3 ms -> 4.1 ms together). Splitting the MoE call into
+2 or 4 independent token chunks gave no full-model gain (8.72 / 8.73 / 8.81 s per micro-step).
+
+**Attention layers**: compiled as one graph per layer (attention + MoE) they cost ~162 ms per 4 rows on one core;
+the attention half compiled alone hits a far worse backward (440 ms), so splitting is not an option. Remaining
+attention-specific cost: the fp32 q / k OffsetRMSNorm (~20 ms of backward per 4 rows), the sigmoid output gate and
+flash attention (~26 ms with recompute).
+
+Full model, 64 cores, 4 rows per core: **37.8 s per 1024 x 4096-token step** (was 39.7 s), same loss curve. The
+step time settles at 37.7-37.9 s after ~10 steps (34.4 s at steps 3-4), with ~23 of 24 GB of device memory in use.
+
 ## Performance plan
 
-Full model, 64 cores, 4 rows per core per micro-step: 11.3 s per micro-step, 44.9 s per 1024 x 4096-token step.
-Done: NKI GDN forward / backward, split compile, NKI MoE dispatch / combine (+ one copy per destination rank),
-4 rows per core (folded norms, vocabulary-chunked loss), GDN short convolution + per-row GDN calls. Backlog, by
-expected gain per step:
-1. **GDN epilogue**: the gated RMSNorm (and the layout back to token-major) in NKI, as the prologue.
-2. **Loss phase** (~0.75 s per micro-step, ~0.4 s floor). nkilib's ``loss/cross_entropy`` needs materialized
-   logits (8 GB at 4 rows): not usable.
-2b. **MoE half compute** (~19 ms per row excluding the all-to-all vs a ~5.7 ms matmul floor): dispatch kernels
-   waiting on semaphores in the backward graph, 7.9 GB of spills (one-core profile, preliminary).
-3. **Overlap the expert all-to-all** with compute (~1.4 s per micro-step exposed): token-chunked MoE pipelining.
-4. **Attention layers** (~2 s per micro-step): not profiled at 4 rows yet.
-5. NKI expert MLP (faster alone, slower in the full model: integration cost), dropless blockwise experts.
-6. Then the vision + text data path (CC12M + FineWeb) and its throughput.
+Full model, 64 cores, 4 rows per core per micro-step: ~9.4 s per micro-step, 37.8 s per 1024 x 4096-token step.
+Backlog, by expected gain:
+1. **Step-time drift** (34.4 -> 37.8 s over the first ~10 steps) at ~23 of 24 GB of device memory: recover the new
+   MoE path's +2.4 GiB, check whether the drift goes away.
+2. **Loss phase** (~0.75 s per micro-step, ~0.4 s floor).
+3. **Attention**: fused q / k OffsetRMSNorm + RoPE prologue and sigmoid-gate epilogue (~2-3 %).
+4. **GDN epilogue**: precision of the fused kernel (bf16 intermediate rounding) so it can be enabled.
+5. Then the vision + text data path (CC12M + FineWeb) and its throughput; learned-router throughput.

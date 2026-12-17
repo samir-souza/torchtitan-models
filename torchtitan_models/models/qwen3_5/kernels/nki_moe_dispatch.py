@@ -109,14 +109,15 @@ def _identity_bf16():
     return ident
 
 
-def _token_assignment_tables(slot_tk, w, tok0, n_tiles, n_slots):
+def _token_assignment_tables(slot_tk, w, tok0, n_tiles, n_slots, clamp=True):
     """Per-token tables of tokens [tok0, tok0 + 128 * n_tiles) for kernels 2 / 4, layout [128 (token % 128),
-    tile * K + k]: clamped column-major gather indices, fp32 validity (slot != S) and fp32 effective weight
-    (w * valid, or valid when w is None)."""
+    tile * K + k]: column-major gather indices (clamped to S - 1 unless ``clamp=False``: dropped = S, out of
+    bounds), fp32 validity (slot != S) and fp32 effective weight (w * valid, or valid when w is None)."""
     K = slot_tk.shape[1]
     n_tok = n_tiles * P
     idx = _load_index_columns(slot_tk, tok0 * K, n_tok * K)
-    nisa.tensor_scalar(dst=idx, data=idx, op0=nl.minimum, operand0=n_slots - 1, engine=nisa.engine.vector)
+    if clamp:
+        nisa.tensor_scalar(dst=idx, data=idx, op0=nl.minimum, operand0=n_slots - 1, engine=nisa.engine.vector)
     slots = nl.ndarray((P, n_tiles * K), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=slots, src=slot_tk.ap(pattern=[[K, P], [P * K, n_tiles], [1, K]], offset=tok0 * K))
     valid = nl.ndarray((P, n_tiles * K), dtype=nl.float32, buffer=nl.sbuf)
@@ -186,6 +187,28 @@ def moe_gather_rows_kernel(src, slot_index, scale=None, rows_per_dma=DEFAULT_ROW
     Returns:
         out (nl.NkiTensor): [S, D], dtype of src.
     """
+    return _gather_rows(src, slot_index, scale, rows_per_dma, nbuf, store_hwdge)
+
+
+@nki.jit
+def moe_gather_rows_pair_kernel(src, slot_index, src2, slot_index2, rows_per_dma=DEFAULT_ROWS_PER_DMA,
+                                nbuf=DEFAULT_NBUF):
+    """
+    Two independent row gathers (kernel 1 twice) in one kernel: ``out[s] = src[slot_index[s]]``,
+    ``out2[s] = src2[slot_index2[s]]`` (0 for out-of-range indices). One kernel instead of two lets the second
+    (small) gather's inputs be built while the first one's index maps are being produced, instead of after it.
+
+    Returns:
+        out (nl.NkiTensor): [S, D], dtype of src.
+        out2 (nl.NkiTensor): [S2, D2], dtype of src2.
+    """
+    out = _gather_rows(src, slot_index, None, rows_per_dma, nbuf, False)
+    out2 = _gather_rows(src2, slot_index2, None, rows_per_dma, 2, False)
+    return out, out2
+
+
+def _gather_rows(src, slot_index, scale, rows_per_dma, nbuf, store_hwdge):
+    """Body of ``moe_gather_rows_kernel``."""
     n_src, d = src.shape
     n_slots = slot_index.shape[0]
     kernel_assert(len(slot_index.shape) == 1, "slot_index must be 1-D [S]")
@@ -225,7 +248,7 @@ def moe_gather_rows_kernel(src, slot_index, scale=None, rows_per_dma=DEFAULT_ROW
 
 @nki.jit
 def moe_gather_sum_kernel(g, slot_tk, w=None, n_pe=None, n_split=None, scalar_init=None, nbuf=DEFAULT_NBUF,
-                          store_hwdge=False, tile_tables=None):
+                          store_hwdge=False, tile_tables=None, skip_dropped=None):
     """
     Weighted sum of gathered rows per token (kernel 2).
 
@@ -238,7 +261,8 @@ def moe_gather_sum_kernel(g, slot_tk, w=None, n_pe=None, n_split=None, scalar_in
         g (nl.NkiTensor): [S, D] rows (bf16).
         slot_tk (nl.NkiTensor): [T, K] int32 slot per assignment, S = dropped.
         w (nl.NkiTensor): optional [T, K] fp32 weights.
-        n_pe (int): assignments (the last n_pe of K) summed on the PE. None: K if w is None else 3.
+        n_pe (int): assignments (the last n_pe of K) summed on the PE. None: K if w is None else 3; 0 if
+            D % 512 != 0.
             n_pe = 0 with scalar_init: k = 0 .. K-1 accumulated in order in fp32, bitwise equal to torch (~7% slower).
         n_split (int): bf16 pieces per weight on the PE (3: exact fp32 weight). None: 1 if w is None else 3.
         scalar_init (bool): k = 0 on ScalarE (w0 * g0 into the fp32 accumulator). Only used when n_pe = 0 (SBUF
@@ -249,6 +273,10 @@ def moe_gather_sum_kernel(g, slot_tk, w=None, n_pe=None, n_split=None, scalar_in
         store_hwdge (bool): force the output stores onto a hardware-DGE queue.
         tile_tables (bool): load / prepare the index and weight tables per 128-token tile (the first gather starts
             earlier; costs VectorE time) instead of once per program. None: w is None (VectorE idle there).
+        skip_dropped (bool): dropped assignments are not read (out-of-bounds index, skipped by the DMA) instead of
+            reading row S - 1: their tile rows keep earlier gathered (finite) data, weighted 0. Saves the HBM
+            reads of dropped rows (collect: 6 of a token's 8 assignments carry nothing under 2 ranks per token).
+            The rotating buffers are zeroed once first. All-PE sums only (n_pe = K). None: w is None and n_pe = K.
 
     Returns:
         out (nl.NkiTensor): [T, D], dtype of g (fp32 accumulation).
@@ -256,8 +284,8 @@ def moe_gather_sum_kernel(g, slot_tk, w=None, n_pe=None, n_split=None, scalar_in
     n_slots, d = g.shape
     n_tok, k_assign = slot_tk.shape
     kernel_assert(w is None or tuple(w.shape) == (n_tok, k_assign), "w must be [T, K]")
-    if n_pe is None:
-        n_pe = k_assign if w is None else min(DEFAULT_N_PE_WEIGHTED, k_assign)
+    if n_pe is None:  # the PE path needs whole PSUM banks of D; small rows (e.g. routing scores) sum on VectorE
+        n_pe = (k_assign if w is None else min(DEFAULT_N_PE_WEIGHTED, k_assign)) if d % PSUM_BANK_F32 == 0 else 0
     if n_split is None:
         n_split = 1 if w is None else DEFAULT_N_SPLIT
     if scalar_init is None:
@@ -265,6 +293,9 @@ def moe_gather_sum_kernel(g, slot_tk, w=None, n_pe=None, n_split=None, scalar_in
     kernel_assert(not (scalar_init and n_pe > 0), "scalar_init needs n_pe = 0: the PE accumulation must start PSUM")
     if tile_tables is None:
         tile_tables = w is None
+    if skip_dropped is None:
+        skip_dropped = w is None and n_pe == k_assign
+    kernel_assert(not skip_dropped or n_pe == k_assign, "skip_dropped needs n_pe = K (stale rows times weight 0)")
     kernel_assert(0 <= n_pe <= k_assign, "n_pe must be in [0, K]")
     kernel_assert(n_pe == 0 or (d % PSUM_BANK_F32 == 0 and 2 * d <= PSUM_F32_PER_PARTITION),
                   f"the PE path needs D % {PSUM_BANK_F32} == 0 and D <= {PSUM_F32_PER_PARTITION // 2}")
@@ -277,23 +308,27 @@ def moe_gather_sum_kernel(g, slot_tk, w=None, n_pe=None, n_split=None, scalar_in
     k_pe0 = k_assign - n_pe
     k_scalar = min(k_scalar, k_pe0)  # all-PE: no ScalarE term
     if not tile_tables:
-        idx, _, w_eff = _token_assignment_tables(slot_tk, w, tok0, n_tiles, n_slots)
+        idx, _, w_eff = _token_assignment_tables(slot_tk, w, tok0, n_tiles, n_slots, clamp=not skip_dropped)
         pieces = _bf16_pieces(w_eff, n_split) if n_pe > 0 else None
     if n_pe > 0:
         ident = _identity_bf16()
     bufs = [nl.ndarray((P, k_assign * d), dtype=g.dtype, buffer=nl.sbuf) for _ in range(nbuf)]
+    if skip_dropped:
+        for buf in bufs:
+            nisa.memset(dst=buf, value=0.0, engine=nisa.engine.gpsimd)
     store_kw = {"dge_mode": nisa.dge_mode.hwdge} if store_hwdge else {}
     n_banks = d // PSUM_BANK_F32
 
     for tile_idx in range(n_tiles):
         if tile_tables:
-            idx, _, w_eff = _token_assignment_tables(slot_tk, w, tok0 + tile_idx * P, 1, n_slots)
+            idx, _, w_eff = _token_assignment_tables(slot_tk, w, tok0 + tile_idx * P, 1, n_slots,
+                                                     clamp=not skip_dropped)
             pieces = _bf16_pieces(w_eff, n_split) if n_pe > 0 else None
             col0 = 0
         else:
             col0 = tile_idx * k_assign  # this tile's assignments in the column-major index / weight tables
         rows = bufs[tile_idx % nbuf]
-        _gather_tile(rows, g, idx, col0, k_assign, oob_skip=False)
+        _gather_tile(rows, g, idx, col0, k_assign, oob_skip=skip_dropped)
 
         def row_k(k):
             return rows[0:P, k * d : (k + 1) * d]
@@ -388,6 +423,50 @@ def moe_pair_dots_kernel(dout, y, slot_tk, nbuf=3, tile_tables=False):
     return ds
 
 
+@nki.jit
+def moe_scatter_index_kernel(values, dest, n_out, n_parts=1):
+    """
+    Scatter of int32 values (kernel 5, the inverse of a routing map):
+
+        out[dest[n]] = values[n]   for dest[n] < n_out (out-of-range entries are skipped)
+
+    Rows of ``out`` that no entry writes are left unwritten (undefined); callers mask them (the maps built from a
+    per-destination cumsum fill each destination's rows ``0 .. count - 1``). Every in-range ``dest`` value must be
+    unique. One indirect-DMA scatter of 128 entries per index column (a scatter takes a [128, 1] index tile).
+
+    ``n_parts`` > 1: the entries are split into ``n_parts`` contiguous parts, part q scattered into its own output
+    (each part split over the programs), the parts' scatters interleaved: consecutive scatters into one tensor
+    wait for each other (~2.4 us per 128 entries), into different tensors they overlap (131072 entries, 2
+    programs: 1.63 ms -> 1.0 ms with 4 parts). The caller merges the parts (it knows which part wrote a row).
+
+    Args:
+        values (nl.NkiTensor): [N] int32 (N multiple of 128 * programs * n_parts).
+        dest (nl.NkiTensor): [N] int32 destination rows.
+        n_out (int): rows of the output.
+        n_parts (int): independent output parts.
+
+    Returns:
+        out (nl.NkiTensor): [n_out, 1] int32 (n_parts = 1), else a tuple of n_parts such outputs.
+    """
+    n = values.shape[0]
+    kernel_assert(tuple(dest.shape) == (n,), "dest must be [N] like values")
+    kernel_assert(n % n_parts == 0, "N must split into n_parts parts")
+    outs = [nl.ndarray((n_out, 1), dtype=values.dtype, buffer=nl.shared_hbm) for _ in range(n_parts)]
+    part = n // n_parts
+    idxs, vals = [], []
+    for q in range(n_parts):
+        row0, n_rows = _program_rows(part)
+        idxs.append(_load_index_columns(dest, q * part + row0, n_rows))
+        vals.append(_load_index_columns(values, q * part + row0, n_rows))
+    n_cols = n_rows // P
+    for col in range(n_cols):
+        for q in range(n_parts):
+            nisa.dma_copy(dst=outs[q].ap(pattern=[[1, P], [1, 1]], vector_offset=idxs[q][0:P, col : col + 1],
+                                         indirect_dim=0),
+                          src=vals[q][0:P, col : col + 1], oob_mode=nisa.oob_mode.skip)
+    return outs[0] if n_parts == 1 else tuple(outs)
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Torch references (CPU / eager; the semantics the kernels are tested against)
 # ----------------------------------------------------------------------------------------------------------------
@@ -420,6 +499,15 @@ def ref_pair_dots(dout: torch.Tensor, y: torch.Tensor, slot_tk: torch.Tensor) ->
     return (_pad_row(y)[slot_tk.long()].float() * dout.float()[:, None]).sum(-1)
 
 
+def ref_scatter_index(values: torch.Tensor, dest: torch.Tensor, n_out: int, n_parts: int = 1) -> torch.Tensor:
+    """out[dest[n]] = values[n] for dest[n] < n_out; rows nobody writes are 0 here (undefined on Neuron).
+    ``n_parts`` > 1: [n_parts, n_out], part q holding the scatter of the q-th contiguous part of the entries."""
+    if n_parts > 1:
+        return torch.stack([ref_scatter_index(v, d, n_out) for v, d in zip(values.chunk(n_parts), dest.chunk(n_parts))])
+    d = dest.long().clamp(0, n_out)
+    return values.new_zeros(n_out + 1).scatter(0, d, values)[:n_out]
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Torch custom ops
 # ----------------------------------------------------------------------------------------------------------------
@@ -435,6 +523,8 @@ def _nki():
         "gather_rows": wrap_nki(moe_gather_rows_kernel),
         "gather_sum": wrap_nki(moe_gather_sum_kernel),
         "pair_dots": wrap_nki(moe_pair_dots_kernel),
+        "scatter_index": wrap_nki(moe_scatter_index_kernel),
+        "gather_rows_pair": wrap_nki(moe_gather_rows_pair_kernel),
     }
     return kernels, (int(get_logical_neuron_cores()),)
 
@@ -479,6 +569,37 @@ def _pair_dots_fake(dout, y, slot_tk):
     return dout.new_empty(tuple(slot_tk.shape), dtype=torch.float32)
 
 
+def _dispatch_pair_impl(x: torch.Tensor, slot_token: torch.Tensor, x2: torch.Tensor,
+                        slot_token2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    kernels, grid = _nki()
+    return kernels["gather_rows_pair"][grid](x.contiguous(), slot_token.contiguous(), x2.contiguous(),
+                                             slot_token2.contiguous())
+
+
+def _dispatch_pair_fake(x, slot_token, x2, slot_token2):
+    return x.new_empty((slot_token.shape[0], x.shape[1])), x2.new_empty((slot_token2.shape[0], x2.shape[1]))
+
+
+def _scatter_index_impl(values: torch.Tensor, dest: torch.Tensor, n_out: int) -> torch.Tensor:
+    kernels, grid = _nki()
+    return kernels["scatter_index"][grid](values.contiguous(), dest.contiguous(), n_out).view(n_out)
+
+
+def _scatter_index_fake(values, dest, n_out):
+    return values.new_empty((n_out,))
+
+
+def _scatter_index4_impl(values: torch.Tensor, dest: torch.Tensor,
+                         n_out: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    kernels, grid = _nki()
+    outs = kernels["scatter_index"][grid](values.contiguous(), dest.contiguous(), n_out, 4)
+    return tuple(o.view(n_out) for o in outs)
+
+
+def _scatter_index4_fake(values, dest, n_out):
+    return tuple(values.new_empty((n_out,)) for _ in range(4))
+
+
 def _register():
     """Custom ops: torch-neuronx ``nki_op`` (lowered into compiled graphs) when available, else plain custom ops."""
     specs = (
@@ -486,6 +607,9 @@ def _register():
         ("qwen35::moe_scatter_scaled", _scatter_scaled_impl, _scatter_scaled_fake),
         ("qwen35::moe_gather_sum", _gather_sum_impl, _gather_sum_fake),
         ("qwen35::moe_pair_dots", _pair_dots_impl, _pair_dots_fake),
+        ("qwen35::moe_scatter_index", _scatter_index_impl, _scatter_index_fake),
+        ("qwen35::moe_dispatch_pair", _dispatch_pair_impl, _dispatch_pair_fake),
+        ("qwen35::moe_scatter_index4", _scatter_index4_impl, _scatter_index4_fake),
     )
     try:
         from torch_neuronx.nki_hop import nki_op
@@ -499,7 +623,8 @@ def _register():
     return tuple(nki_op(name, impl, mutates_args={}, fake_fn=fake) for name, impl, fake in specs)
 
 
-moe_dispatch_op, moe_scatter_scaled_op, moe_gather_sum_op, moe_pair_dots_op = _register()
+(moe_dispatch_op, moe_scatter_scaled_op, moe_gather_sum_op, moe_pair_dots_op, moe_scatter_index_op,
+ moe_dispatch_pair_op, moe_scatter_index4_op) = _register()
 
 
 def moe_dispatch(x: torch.Tensor, slot_token: torch.Tensor) -> torch.Tensor:
@@ -528,6 +653,28 @@ def moe_pair_dots(dout: torch.Tensor, y: torch.Tensor, slot_tk: torch.Tensor) ->
     if dout.device.type != "neuron":
         return ref_pair_dots(dout, y, slot_tk)
     return moe_pair_dots_op(dout, y, _i32(slot_tk))
+
+
+def moe_dispatch_pair(x: torch.Tensor, slot_token: torch.Tensor, x2: torch.Tensor,
+                      slot_token2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(moe_dispatch(x, slot_token), moe_dispatch(x2, slot_token2))`` in one kernel on Neuron."""
+    if x.device.type != "neuron":
+        return ref_dispatch(x, slot_token), ref_dispatch(x2, slot_token2)
+    return moe_dispatch_pair_op(x, _i32(slot_token), x2, _i32(slot_token2))
+
+
+def moe_scatter_index(values: torch.Tensor, dest: torch.Tensor, n_out: int, n_parts: int = 1) -> torch.Tensor:
+    """out [n_out] = values [N] scattered to rows dest [N] (dest >= n_out skipped; in-range dest unique). Rows nobody
+    writes are UNDEFINED on Neuron (0 elsewhere): mask them. Kernel 5 on Neuron (replaces an XLA scatter, which
+    runs serially on GpSimd: ~19 ms for 131072 entries). ``n_parts`` (1 or 4): [n_parts, n_out], part q = the
+    scatter of the q-th contiguous quarter of the entries (faster; the caller merges)."""
+    if n_parts not in (1, 4):
+        raise ValueError(f"n_parts must be 1 or 4, got {n_parts}")
+    if values.device.type != "neuron":
+        return ref_scatter_index(values, dest, n_out, n_parts)
+    if n_parts == 4:
+        return torch.stack(moe_scatter_index4_op(_i32(values), _i32(dest), n_out))
+    return moe_scatter_index_op(_i32(values), _i32(dest), n_out)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -572,6 +719,49 @@ class _Collect(torch.autograd.Function):
     def backward(ctx, dout):
         (slot_token,) = ctx.saved_tensors
         return moe_dispatch(dout.contiguous(), slot_token), None, None
+
+
+class _Rows(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, src, index, inv_index):
+        ctx.save_for_backward(inv_index)
+        return moe_dispatch(src, index)
+
+    @staticmethod
+    def backward(ctx, dout):
+        (inv_index,) = ctx.saved_tensors
+        return moe_dispatch(dout.contiguous(), inv_index), None, None
+
+
+def moe_rows_autograd(src: torch.Tensor, index: torch.Tensor, inv_index: torch.Tensor) -> torch.Tensor:
+    """out [S, D] = src [N, D] gathered by index [S] (index >= N -> zero row; each src row used at most once), any
+    dtype / row size, with autograd: dsrc = dout gathered by ``inv_index`` [N] (the inverse map, >= S -> zero row).
+    Kernel 1 both ways."""
+    return _Rows.apply(src, index, inv_index)
+
+
+class _DispatchPair(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, slot_token, slot_tk, x2, slot_token2, slot_tk2):
+        ctx.shared = slot_token2 is None  # dynamo traces no autograd.Function with a tensor passed twice
+        ctx.save_for_backward(slot_tk, slot_tk if ctx.shared else slot_tk2)
+        return moe_dispatch_pair(x, slot_token, x2, slot_token if ctx.shared else slot_token2)
+
+    @staticmethod
+    def backward(ctx, dx_s, dx2_s):
+        slot_tk, slot_tk2 = ctx.saved_tensors
+        dx = moe_gather_sum(dx_s.contiguous(), slot_tk, None) if ctx.needs_input_grad[0] else None
+        dx2 = moe_gather_sum(dx2_s.contiguous(), slot_tk2, None) if ctx.needs_input_grad[3] else None
+        return dx, None, None, dx2, None, None
+
+
+def moe_dispatch_pair_autograd(x: torch.Tensor, slot_token: torch.Tensor, slot_tk: torch.Tensor, x2: torch.Tensor,
+                               slot_token2: Optional[torch.Tensor] = None,
+                               slot_tk2: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(moe_dispatch_autograd(x, slot_token, slot_tk), moe_dispatch_autograd(x2, slot_token2, slot_tk2))`` with
+    both forward gathers in one kernel (``x2`` may be small rows of any dtype, e.g. [T, K] fp32 routing scores;
+    its backward then sums on VectorE). ``slot_token2`` / ``slot_tk2`` None: the same maps as ``x``."""
+    return _DispatchPair.apply(x, slot_token, slot_tk, x2, slot_token2, slot_tk2)
 
 
 def slot_scores(w: torch.Tensor, slot_tk: torch.Tensor, n_slots: int) -> torch.Tensor:

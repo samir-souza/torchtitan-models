@@ -109,6 +109,8 @@ def _pairs_worker(rank: int, port: int, out: dict, routing: str, path: str) -> N
         s_ep = scores.clone().requires_grad_()
         if path == "nki":
             y = ep._forward_nki_pairs(x_ep, s_ep, ids)
+        elif path == "nki_chunked":  # ep_chunks=2: independent token chunks, concatenated
+            y = torch.cat([ep._forward_nki_pairs(x, s, i) for x, s, i in zip(x_ep.chunk(2), s_ep.chunk(2), ids.chunk(2))])
         else:
             y = ep(x_ep, s_ep, ids, torch.bincount(ids.flatten(), minlength=E))
         (y * up).sum().backward()
@@ -125,7 +127,7 @@ def _pairs_worker(rank: int, port: int, out: dict, routing: str, path: str) -> N
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs gloo")
-@pytest.mark.parametrize("path", ["pytorch", "nki"])
+@pytest.mark.parametrize("path", ["pytorch", "nki", "nki_chunked"])
 @pytest.mark.parametrize("routing", ["contiguous", "random"])
 def test_ep_one_copy_per_destination_matches_unsharded(routing, path):
     port = _free_port()
