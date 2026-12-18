@@ -22,7 +22,7 @@ weights and synthetic tokens, balanced expert routing (token t -> experts 8t..8t
 
 | | step time | tokens/s | MFU |
 |---|---:|---:|---:|
-| this port, settings below | **34.3 s** | **122k** | **21.9 %** |
+| this port, settings below | **34.34 s** | **122.1k** | **21.9 %** |
 
 MFU counts model FLOPs (19.12 GFLOP per token, forward + backward, recompute excluded) against the box peak
 (16 chips x 667 TFLOPS dense BF16); 29.2 % counting the recompute FLOPs. Mean of the last 20 of 30 steps

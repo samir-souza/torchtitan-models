@@ -21,7 +21,7 @@ language model is optimized for pretraining throughput with NKI kernels.
 | NVIDIA Isaac **GR00T N1.6** (3B) | [`models/gr00t_n1_6`](torchtitan_models/models/gr00t_n1_6/README.md) | Isaac-GR00T, branch `n1d6` | parity with NVIDIA's reported LIBERO-10 score |
 | Physical Intelligence **π0.5** (3.4B) | [`models/pi05`](torchtitan_models/models/pi05/README.md) | [openpi](https://github.com/Physical-Intelligence/openpi) | parity with openpi's LIBERO release |
 | Hugging Face **SmolVLM2** (256M) | [`models/smolvlm2`](torchtitan_models/models/smolvlm2/README.md) | [transformers](https://github.com/huggingface/transformers) `SmolVLMForConditionalGeneration` | logits / gradient parity; VQA fine-tune |
-| Alibaba **Qwen3.5-35B-A3B** (35B, 3B active, MoE + Gated DeltaNet) | [`models/qwen3_5`](torchtitan_models/models/qwen3_5/README.md) | torchtitan 0.4 Qwen3.5; [transformers](https://github.com/huggingface/transformers) `Qwen3_5Moe` | logits / gradient parity; 111k tokens/s pretraining on one trn2.48xlarge |
+| Alibaba **Qwen3.5-35B-A3B** (35B, 3B active, MoE + Gated DeltaNet) | [`models/qwen3_5`](torchtitan_models/models/qwen3_5/README.md) | torchtitan 0.4 Qwen3.5; [transformers](https://github.com/huggingface/transformers) `Qwen3_5Moe` | logits / gradient parity; 122.1k tokens/s pretraining on one trn2.48xlarge |
 
 ## Results: LIBERO-10 simulator success
 
@@ -51,7 +51,7 @@ Notes:
 
 One trn2.48xlarge (64 NeuronCores), sequences of 4096 tokens, 1024 sequences (4.2M tokens) per optimizer step,
 4 sequences per core per micro-step, bf16 weights / gradients / Adam state, full activation recompute, random
-weights, synthetic tokens and balanced expert routing: **34.3 s per step, 122k tokens/s, 21.9 % MFU** (model
+weights, synthetic tokens and balanced expert routing: **34.34 s per step, 122.1k tokens/s, 21.9 % MFU** (model
 FLOPs against 16 x 667 TFLOPS dense BF16). It comes from NKI kernels for the Gated DeltaNet layers (fused
 prologue, chunked recurrence forward and backward) and the MoE token dispatch, split compilation of the GDN
 layers, and the memory work that fits 4 sequences per core. Settings and the full optimization log:
