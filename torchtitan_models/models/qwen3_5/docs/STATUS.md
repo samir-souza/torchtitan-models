@@ -337,6 +337,25 @@ graph's attention elementwise work 25 -> 15.6 ms. Full model, same instance and 
 
 -0.8 s per step (-2.4 %), same loss (to 1e-4), same peak (14.5-14.6 GiB), no allocation failures.
 
+## Rows per core, loss chunks, step profile (2026-12-18)
+
+Step profile (rank 0, step 3, fused attention, per full step): GDN halves backward ~9.7 s (incl. ~2.5 s recompute),
+MoE halves backward ~5.7 s, attention layers backward ~4.2 s, MoE halves forward ~3.0 s (re-run in backward), output
+head + loss ~3.1 s (matmuls at ~50 % of peak; floor ~1.6 s), GDN halves forward ~2.5 s, embedding / small ops / idle
+~2.4 s. Recompute is ~7 s per step (~21 %) but skipping it needs several GB per core that are not free (MoE half
+~0.7 GB per layer).
+
+More rows per core is slower per row (same instance, steps 2-4):
+
+| rows per core (GBS) | step | tokens/s | s per row |
+|---:|---:|---:|---:|
+| 4 (1024) | 32.9 s | 127.5k | 2.06 |
+| 5 (1280) | 46.0 s | 114.0k | 2.30 |
+| 6 (1536) | 54.2 s | 116.0k | 2.26 |
+
+Loss chunks (token chunks x vocabulary pieces, 4 rows): 8 x 8 32.9 s; **4 x 8 32.6 s, 14.5 GiB**; 8 x 4 32.7 s,
+15.2 GiB; 4 x 4 32.5 s, 15.2 GiB. Same loss in all. 4 x 8 is the new benchmark setting (-1.1 %).
+
 ## Validation of the fast configuration (2026-12-18)
 
 **Per layer, current code, one core, 4096 tokens, forward + backward with recompute, bf16 on Neuron vs CPU fp32**
