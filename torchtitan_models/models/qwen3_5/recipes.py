@@ -25,8 +25,11 @@ Environment knobs (defaults in brackets):
                         overlap (no full-model gain measured at 2 or 4)  [1]
   QWEN35_GDN_EPILOGUE   NKI GDN path: fused gated-RMSNorm epilogue (kernels.nki_gdn_epilogue; faster alone, no
                         full-model gain measured and coarser bf16 rounding)  [0]
+  QWEN35_ATTN_FUSED     full-attention layers: q / k norm + RoPE + flash attention + output gate as one fused NKI op,
+                        and NKI pre-norms (model/attention.py)  [0]
   QWEN35_CAPACITY       expert capacity factor (tokens past capacity are dropped)  [2.0]
-  QWEN35_GDN_KERNEL     pytorch (chunked rule) | nki (NKI prologue + GDN forward / backward, kernels/)  [pytorch]
+  QWEN35_GDN_KERNEL     nki (NKI prologue + GDN forward / backward, kernels/) | pytorch (chunked rule; CPU reference
+                        only, rejected on Neuron: see docs/STATUS.md)  [nki]
   QWEN35_COMPILE_MODE   none | blocks | sublayers (attention and MoE halves compiled separately)  [blocks]
   QWEN35_GDN_ROWS_PER_CALL  sublayers: rows per compiled call of the GDN half (unset = the whole micro-batch)  [unset]
   QWEN35_LOSS_CHUNKS    chunks of the output head + loss                 [8]
@@ -71,9 +74,9 @@ from torchtitan_models.models.qwen3_5.model import build_model_config  # noqa: E
 from torchtitan_models.paths import ASSETS  # noqa: E402
 
 
-# Saved under full recompute with the PyTorch GDN kernel: its input projections. Recomputing them together with the
-# plain-PyTorch GDN core inside the compiled backward gives wrong gradients on Neuron (and a neuronx-cc internal
-# error at 2048 tokens; docs/STATUS.md). Cost ~12k values per token per GDN layer. The NKI kernel needs nothing kept.
+# Saved under full recompute with the PyTorch GDN kernel (CPU only now): its input projections. On Neuron the
+# plain-PyTorch GDN is rejected (neuronx-cc internal error / wrong gradients; docs/STATUS.md). The NKI kernel needs
+# nothing kept.
 # With compile_mode=sublayers the NKI GDN half compiles fastest with them kept too (143 vs 238 ms per GDN layer).
 REMAT_SAVE_DEFAULT = {("pytorch", "blocks"): "attention.in_proj_*", ("pytorch", "sublayers"): "attention.in_proj_*",
                       ("nki", "blocks"): "none", ("nki", "sublayers"): "attention.in_proj_*"}
@@ -114,7 +117,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
     if adam not in ("fused", "foreach", "single"):
         raise ValueError(f"QWEN35_ADAM must be fused, foreach or single, got {adam!r}")
     remat = env("QWEN35_REMAT", "none")
-    gdn_kernel = env("QWEN35_GDN_KERNEL", "pytorch")
+    gdn_kernel = env("QWEN35_GDN_KERNEL", "nki")
     compile_mode = env("QWEN35_COMPILE_MODE", "blocks")
     save = env("QWEN35_REMAT_SAVE", REMAT_SAVE_DEFAULT.get((gdn_kernel, compile_mode), "none"))
     remat_save = [] if save == "none" else [r for r in save.split(",") if r]
@@ -128,6 +131,7 @@ def text_cpt_recipe(flavor: str = "35B-A3B") -> Trainer.Config:
                                expert_kernel=env("QWEN35_MOE_KERNEL", "pytorch"),
                                dispatch_kernel=env("QWEN35_MOE_DISPATCH", "pytorch"),
                                ep_chunks=env("QWEN35_MOE_CHUNKS", 1), gdn_epilogue=env("QWEN35_GDN_EPILOGUE", False),
+                               attn_fused=env("QWEN35_ATTN_FUSED", False),
                                compile_mode=compile_mode, gdn_rows_per_call=_optional_int("QWEN35_GDN_ROWS_PER_CALL"))
     checkpointer = None
     if pretrained or save_every > 0:

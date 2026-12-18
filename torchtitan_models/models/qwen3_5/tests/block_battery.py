@@ -147,7 +147,7 @@ def main() -> None:
     p.add_argument("--iters", type=int, default=3)
     p.add_argument("--no-image", action="store_true")
     p.add_argument("--remat", action="store_true", help="wrap the block in full activation recompute (torch_remat, as training)")
-    p.add_argument("--gdn-kernel", default="pytorch", help="pytorch | nki")
+    p.add_argument("--gdn-kernel", default="nki", help="nki | pytorch (CPU reference; rejected on Neuron)")
     p.add_argument("--remat-save", default="", help="comma-separated remat regions to save (block-relative globs)")
     p.add_argument("--capacity", type=float, default=0.0, help="expert capacity factor (0 = dropless, for numerics)")
     p.add_argument("--ckpt", default=os.path.join(ASSETS, "hf", "Qwen3.5-35B-A3B-Base"))

@@ -22,11 +22,12 @@ weights and synthetic tokens, balanced expert routing (token t -> experts 8t..8t
 
 | | step time | tokens/s | MFU |
 |---|---:|---:|---:|
-| this port, settings below | **37.8 s** | **111k** | **19.9 %** |
+| this port, settings below | **34.3 s** | **122k** | **21.9 %** |
 
 MFU counts model FLOPs (19.12 GFLOP per token, forward + backward, recompute excluded) against the box peak
-(16 chips x 667 TFLOPS dense BF16); 26.5 % counting the recompute FLOPs. The path from the first full run
-(377 s per step) to this one, with a profile behind every change, is in [docs/STATUS.md](docs/STATUS.md).
+(16 chips x 667 TFLOPS dense BF16); 29.2 % counting the recompute FLOPs. Mean of the last 20 of 30 steps
+(34.30-34.40 s). The path from the first full run (377 s per step) to this one, with a profile behind every
+change, is in [docs/STATUS.md](docs/STATUS.md).
 
 Settings (environment knobs of `recipes.py`):
 
@@ -38,9 +39,17 @@ QWEN35_REMAT=full QWEN35_REMAT_SAVE=none QWEN35_FSDP_RESHARD=always \
 QWEN35_LOSS_CHUNKS=8 QWEN35_LOSS_VOCAB_CHUNKS=8 QWEN35_REDUCE_DTYPE=bfloat16
 ```
 
+`QWEN35_ATTN_FUSED=1` (fused NKI attention on the 10 full-attention layers) is a further -2.4 % per step, measured
+on an instance with a throttling chip (docs/STATUS.md); not yet in the numbers above.
+
 `QWEN35_EP_RANKS_PER_TOKEN=2` sends a token once to each core owning one of its experts; 2 is exact for the
 balanced routing above (8 consecutive experts on 2 cores). With a learned router leave it unset (one copy per
-token and expert).
+token and expert). With a learned router the static expert capacity drops the tokens past each expert's
+slots, and the drops depend on the rows per core; set `QWEN35_CAPACITY` high enough that drops are negligible
+when comparing with dropless MoE training (docs/STATUS.md, validation).
+
+The GDN layers run the NKI kernels on Neuron (`QWEN35_GDN_KERNEL=nki`, the default). The plain-PyTorch GDN is a
+CPU reference (tests, Hugging Face parity) and is rejected on Neuron, where neuronx-cc 2.28 miscompiles it.
 
 What the throughput comes from:
 - **NKI kernels for the Gated DeltaNet layers**: a fused prologue (short convolution + silu, l2norm, decay / beta
@@ -68,12 +77,14 @@ All knobs are documented in the `recipes.py` docstring.
 ## Layout
 
 ```
-model/      model.py (Qwen35TrnModel: split compile, FSDP2 / EP placement, folded pre-norms), flavors.py (seam
+model/      model.py (Qwen35TrnModel: split compile, FSDP2 / EP placement, folded pre-norms), attention.py (fused
+            NKI attention + pre-norms, QWEN35_ATTN_FUSED), flavors.py (seam
             replacements), gdn.py (RowInnerGDN, RowGDN, chunked GDN rule, short convolution), gdn_bwd.py (explicit
             chunked backward, the kernels' oracle), moe.py (StaticRoutedExperts: static capacity, EP paths),
             vision.py, weights.py
 kernels/    gdn_nki.py (GDN core op), nki_gdn_fwd.py, nki_gdn_bwd.py, nki_gdn_prologue.py, nki_gdn_epilogue.py,
-            nki_moe_dispatch.py, nki_experts.py; each with a PyTorch reference used off Neuron
+            nki_attn_fused.py, nki_offset_rmsnorm.py, nki_moe_dispatch.py, nki_experts.py; each with a PyTorch
+            reference used off Neuron
 vocab_loss.py  output head + cross-entropy chunked over tokens and vocabulary
 recipes.py  qwen35_text_cpt (FineWeb continued pretraining) and its knobs
 tests/      CPU tests (model, kernels' references, EP, vocabulary loss, Hugging Face parity), block_battery.py

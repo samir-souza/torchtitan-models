@@ -4,7 +4,9 @@ The model is torchtitan's ``Qwen35Model`` (``torchtitan.models.qwen3_5``) as ``Q
 per-block compile, FSDP2 on torch 2.14, row positions). ``build_model_config`` takes torchtitan's flavor config and
 replaces, wherever they occur:
 
-* full-attention inner attention (varlen / flex) -> ``CausalSDPA`` per row of ``seq_len`` tokens;
+* full-attention inner attention (varlen / flex) -> ``CausalSDPA`` per row of ``seq_len`` tokens; with
+  ``attn_fused`` the full-attention layers' ``Qwen35Attention`` / pre-norms -> ``RowQwen35Attention`` /
+  ``NkiOffsetRMSNorm`` (fused NKI kernels on Neuron, ``model/attention.py``);
 * GDN ``InnerGDN`` / ``GDNKernel`` (attn-gym) -> ``RowInnerGDN`` / ``ChunkGDNKernel`` (plain PyTorch);
 * MoE ``RoutedExperts`` (grouped GEMM) -> ``StaticRoutedExperts`` (fixed expert capacity);
 * vision flex attention over packed images -> ``ImageSDPA`` per image (every image ``image_size`` square);
@@ -25,7 +27,9 @@ from torchtitan.models.common.moe.moe import RoutedExperts, TokenChoiceTopKRoute
 from torchtitan.models.common.nn_modules import GELU
 from torchtitan.models.common.vision_encoder import VisionAttention
 from torchtitan.models.qwen3_5 import flavors as tt_flavors
+from torchtitan.models.qwen3_5.model import Qwen35Attention
 
+from torchtitan_models.models.qwen3_5.model.attention import NkiOffsetRMSNorm, RowQwen35Attention
 from torchtitan_models.models.qwen3_5.model.gdn import ChunkGDNKernel, RowGDN, RowInnerGDN
 from torchtitan_models.models.qwen3_5.kernels.gdn_nki import NkiGDNKernel
 from torchtitan_models.models.qwen3_5.model.model import Qwen35TrnModel
@@ -63,7 +67,7 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
                        ep_ranks_per_token: float | None = None,
                        expert_kernel: str = "pytorch", dispatch_kernel: str = "pytorch",
                        gdn_rows_per_call: int | None = None, ep_chunks: int = 1,
-                       gdn_epilogue: bool = False) -> Qwen35TrnModel.Config:
+                       gdn_epilogue: bool = False, attn_fused: bool = False) -> Qwen35TrnModel.Config:
     parallelism = parallelism or ParallelismConfig()
     for name in ("tensor_parallel_degree", "context_parallel_degree", "pipeline_parallel_degree"):
         if getattr(parallelism, name, 1) not in (1, -1):
@@ -91,6 +95,12 @@ def build_model_config(flavor: str = "35B-A3B", *, seq_len: int = 4096, parallel
         old = attn.inner_attention
         attn.inner_attention = CausalSDPA.Config(seq_len=seq_len, **{k: v for k, v in _fields(old).items()
                                                                     if k in ("param_init", "sharding_config")})
+    if attn_fused:  # full-attention layers: fused NKI attention + NKI pre-norms on Neuron
+        for layer in cfg.layers:
+            if type(layer.attention) is Qwen35Attention.Config:
+                layer.attention = RowQwen35Attention.Config(**_fields(layer.attention))
+                layer.attention_norm = NkiOffsetRMSNorm.Config(**_fields(layer.attention_norm))
+                layer.ffn_norm = NkiOffsetRMSNorm.Config(**_fields(layer.ffn_norm))
     if not router_aux_loss:  # e.g. parity with Hugging Face's plain next-token loss
         for _, router, _, _ in cfg.traverse(TokenChoiceTopKRouter.Config):
             router.aux_loss = None

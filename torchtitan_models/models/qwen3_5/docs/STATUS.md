@@ -273,7 +273,7 @@ int32 sort-free index math, and, when the receiver capacity covers every receive
 balanced routing), a pair-slot receiver: no receiver slot maps, the 4 local experts as one dense MLP (gate / up
 in one matmul, the routing score applied to the hidden state, down projection + expert sum in one matmul, fp32
 accumulation). Other settings take the compact path. Harness: 84.1 -> 38.1 ms per 4 rows, gradients at the bf16
-level. Full model, 4 rows per core: 11.06 -> 8.72 s per micro-step (+2.4 GiB of device memory).
+level. Full model, 4 rows per core: 11.06 -> 8.72 s per micro-step.
 
 **GDN epilogue** (``kernels/nki_gdn_epilogue.py``, ``RowGDN``, ``QWEN35_GDN_EPILOGUE``, off by default): the gated
 RMSNorm reading the GDN core's head-major output, as one NKI forward (0.22 ms per row) and backward (0.46 ms)
@@ -289,15 +289,96 @@ the attention half compiled alone hits a far worse backward (440 ms), so splitti
 attention-specific cost: the fp32 q / k OffsetRMSNorm (~20 ms of backward per 4 rows), the sigmoid output gate and
 flash attention (~26 ms with recompute).
 
-Full model, 64 cores, 4 rows per core: **37.8 s per 1024 x 4096-token step** (was 39.7 s), same loss curve. The
-step time settles at 37.7-37.9 s after ~10 steps (34.4 s at steps 3-4), with ~23 of 24 GB of device memory in use.
+Full model, 64 cores, 4 rows per core: **37.8 s per 1024 x 4096-token step** (was 39.7 s), same loss curve, peak
+14.7 GiB allocated per core. (With ``NKI_ENABLE_TRACE_CACHE=0`` the peak is 16.8 GiB with allocation retries.)
+
+**Step-time drift.** Steps 2-4 run at 33.7 s, then the step time rises to ~37.9 s by step 10 and stays there. Step
+profiles of rank 0 at steps 4 and 20: the compute-only graphs (GDN halves) are unchanged; the graphs containing
+all-to-alls are slower and the all-to-alls themselves take longer (the 687 large ones per step: median 6.2 ms at step
+4, 8.5 ms with p90 10.9 ms at step 20), plus ~1.2 s more idle. Not memory pressure (no allocation failures, 14.7 GiB);
+not seen with the previous MoE code (39.7 s flat over 30 steps).
+Experiments (12-step runs, GBS 1024):
+
+| change | steps 2-4 | steady state |
+|---|---:|---:|
+| none | 33.7 s | 37.9 s |
+| device sync before every step | 33.7 s | 38.0 s |
+| 15 s idle before every step | 33.65 s + 15 s | 33.65 s + 15 s (no drift) |
+| 2 s idle before every step | 33.7 s + 2 s | 35.2 s + 2 s |
+| dispatch all-to-all outputs kept for 16 layers (-8 % link bytes) | 34.3 s | 38.0 s |
+
+Only idle time prevents it. **Cause: one throttling chip on that instance.** ``neuron-monitor`` per-core
+utilization and the per-device sysfs counters (5 s sampling) show device 12 (cores 48-51) drawing ~2.6x the idle
+power of the other chips; its ``ham_throttle`` level drops from 172 to ~140 after ~2 minutes of load, its cores run
+96.6 % busy while the others sit at ~92 %, and every all-to-all waits for it. **On another trn2.48xlarge the same
+commit runs flat: 34.34 s per step (34.30-34.40 over the last 20 of 30 steps) = 122.1k tokens/s, 21.9 % MFU
+(29.2 % counting recompute)**, with losses identical to the digit to the first instance. A two-stage (per-chip)
+dispatch that would halve the inter-chip bytes needs an all-to-all over one core per chip, which the collective
+engine rejects ("not a supported operation for mesh"). The fused GDN epilogue, re-measured with the trace cache on:
+8.59 vs 8.48 s per micro-step without it (stays off).
+
+## Fused NKI attention (``QWEN35_ATTN_FUSED=1``, 2026-12-18)
+
+``model/attention.py``: on the 10 full-attention layers, ``RowQwen35Attention`` runs q / k OffsetRMSNorm + partial
+RoPE (prologue kernel), nkilib ``attention_cte`` / ``attention_bwd`` (q / k channel-major, native GQA, no K / V
+expansion) and the sigmoid output gate (epilogue kernel) as one op, forward and backward
+(``kernels/nki_attn_fused.py``); ``NkiOffsetRMSNorm`` runs those layers' two pre-norms
+(``kernels/nki_offset_rmsnorm.py``; alone, with the stock attention, it is slower). The op's PyTorch reference
+matches torchtitan's ``Qwen35Attention`` to 1e-5 (output and every gradient, CPU fp32, ``test_kernels.py``).
+
+One attention layer, 4 rows, one core: ~157 -> 138.6 ms wall (forward + backward with recompute); the backward
+graph's attention elementwise work 25 -> 15.6 ms. Full model, same instance and session, 8-step runs:
+
+| step | without | with |
+|---|---:|---:|
+| 2 | 33.71 s | 32.96 s |
+| 3 | 33.68 s | 32.86 s |
+| 4 | 33.98 s | 33.16 s |
+
+-0.8 s per step (-2.4 %), same loss (to 1e-4), same peak (14.5-14.6 GiB), no allocation failures.
+
+## Validation of the fast configuration (2026-12-18)
+
+**Per layer, current code, one core, 4096 tokens, forward + backward with recompute, bf16 on Neuron vs CPU fp32**
+(relative L2; ``block_check`` with the NKI GDN kernels and split compile):
+
+| layer | output | parameter gradients | input gradients |
+|---|---:|---:|---:|
+| GDN layer | 3.9e-3 | 1.4e-2 | 6.4e-3 |
+| full-attention layer | 2.9e-3 | 9.5e-3 | 2.9e-3 |
+
+**Real data, full model** (pretrained weights, FineWeb, learned router, capacity 2.0, 64 cores, 128 rows per step,
+bf16 states). The fast configuration (NKI GDN, NKI MoE dispatch / combine, vocabulary-chunked loss, 2 rows per core)
+trains stably at 12.3 s per step, loss 2.61 -> 2.52 over 20 steps. A reference with PyTorch MoE dispatch / combine and
+torchtitan's standard loss at 1 row per core sits 0.058 higher at every step, from step 1. On the 4-layer model,
+step-1 loss:
+
+| rows per core | fast dispatch + loss | PyTorch dispatch + standard loss |
+|---|---:|---:|
+| 1 | 10.79016 | 10.79010 |
+| 2 | 10.79330 | 10.79326 |
+| 1, capacity 8.0 | 10.80911 | |
+
+At equal rows per core the paths agree to 6e-5. The offset is token dropping: the capacity is per micro-batch
+(``ceil(T * top_k / E * factor)`` slots per source rank and expert), so a learned router drops different tokens at
+different rows per core. The capacity factor itself moves the loss (10.790 -> 10.809 at 1 row). Without drops a
+token's MoE output depends only on that token, so the result no longer depends on the batch. Capacity 8.0 at 2 rows
+per core does not fit (device allocation failures). Dropless training with a learned router therefore needs fewer
+rows per core or a dropless MoE kernel (nkilib blockwise); the benchmark's balanced gate drops nothing at capacity 1.0.
+
+**The plain-PyTorch GDN on Neuron is broken** and is now rejected there (``RowInnerGDN.run_stages``; the recipe
+default is ``QWEN35_GDN_KERNEL=nki``). Compiled with neuronx-cc 2.28 at 4096 tokens it fails with an internal error
+(``NCC_INAS001``, code ``IGAA901``) in both compile modes, on one GDN layer and in the full model. With the short
+convolution written as ``F.conv1d`` instead of shifted multiply-adds it compiles, but its gradients are wrong
+(relative error 0.89 parameter, 0.45 input vs CPU fp32; the NKI path: 0.014 / 0.006). It stays as the CPU reference:
+Hugging Face parity, the kernels' oracle, and the NKI op's fallback off Neuron.
 
 ## Performance plan
 
 Full model, 64 cores, 4 rows per core per micro-step: ~9.4 s per micro-step, 37.8 s per 1024 x 4096-token step.
 Backlog, by expected gain:
-1. **Step-time drift** (34.4 -> 37.8 s over the first ~10 steps) at ~23 of 24 GB of device memory: recover the new
-   MoE path's +2.4 GiB, check whether the drift goes away.
+1. **Step-time drift** (33.7 -> 37.8 s over the first ~10 steps, all-to-alls up to ~1.75x slower): find the cause
+   (interconnect / DMA throttling under the higher load, or a runtime effect of the new MoE path's buffers).
 2. **Loss phase** (~0.75 s per micro-step, ~0.4 s floor).
 3. **Attention**: fused q / k OffsetRMSNorm + RoPE prologue and sigmoid-gate epilogue (~2-3 %).
 4. **GDN epilogue**: precision of the fused kernel (bf16 intermediate rounding) so it can be enabled.

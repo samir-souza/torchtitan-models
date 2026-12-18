@@ -195,6 +195,11 @@ class RowInnerGDN(InnerGDN):
         GDN core op. Off Neuron (CPU tests) the same math runs in PyTorch, head-major."""
         from ..kernels.gdn_nki import NkiGDNKernel
 
+        if not isinstance(self.kernel, NkiGDNKernel) and query_TC.device.type == "neuron":
+            raise RuntimeError(
+                "The plain-PyTorch GDN (gdn_kernel='pytorch') is a CPU reference only: compiled for Neuron it fails "
+                "in neuronx-cc 2.28 (NCC_INAS001) or, with the short convolution as F.conv1d, compiles to wrong "
+                "gradients (docs/STATUS.md). Use gdn_kernel='nki' (QWEN35_GDN_KERNEL=nki) on Neuron.")
         if not isinstance(self.kernel, NkiGDNKernel) or cu_seqlens is not None or routing is not None:
             return super().run_stages(query_TC, key_TC, value_TC, a_TH, b_TH, conv_q_weight_C1W, conv_k_weight_C1W,
                                       conv_v_weight_C1W, A_log_H, dt_bias_H, cu_seqlens=cu_seqlens,

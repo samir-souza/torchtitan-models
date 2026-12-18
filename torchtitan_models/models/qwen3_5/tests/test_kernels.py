@@ -164,3 +164,52 @@ def test_explicit_gdn_backward_matches_autograd():
     got = gdn_bwd.gdn_backward(q.detach(), k.detach(), v.detach(), g.detach(), beta.detach(), scale, up)
     for name, a, w in zip(("dq", "dk", "dv", "dg", "dbeta"), got, want):
         assert float((a - w).norm() / w.norm()) < 1e-5, name
+
+
+def test_fused_attention_reference_matches_stock():
+    """``kernels.nki_attn_fused`` (its PyTorch reference off Neuron) == torchtitan's ``Qwen35Attention`` forward and
+    every gradient, CPU fp32, on the real model's attention shapes."""
+    import copy
+    import types
+
+    from torchtitan_models.models.qwen3_5.kernels import nki_attn_fused
+    from torchtitan_models.models.qwen3_5.model import build_model_config
+
+    seq, rows = 256, 2
+    cfg = build_model_config("35B-A3B", seq_len=seq, layers=4, vision_layers=1, capacity_factor=1.0,
+                             router_aux_loss=False)
+    with torch.device("meta"):
+        stock = cfg.layers[3].attention.build()
+    stock.to_empty(device="cpu")
+    torch.manual_seed(0)
+    stock.init_states()
+    for p in stock.parameters():
+        torch.nn.init.normal_(p, std=0.02 if p.ndim > 1 else 0.3)
+    fused = copy.deepcopy(stock)
+    fused.forward = types.MethodType(nki_attn_fused.fused_attention_forward, fused)
+    x, up = torch.randn(rows * seq, 2048), torch.randn(rows * seq, 2048)
+    pos = torch.arange(seq).repeat(rows)
+    res = []
+    for a in (stock, fused):
+        xi = x.clone().requires_grad_()
+        a(xi, None, pos).backward(up)
+        res.append([xi.grad] + [p.grad for p in a.parameters()])
+    for g_s, g_f in zip(*res):
+        assert float((g_f - g_s).norm() / g_s.norm()) < 1e-5
+    out_s, out_f = stock(x, None, pos), fused(x, None, pos)
+    assert float((out_f - out_s).norm() / out_s.norm()) < 1e-5
+
+
+def test_attn_fused_config():
+    from torchtitan.models.qwen3_5.model import OffsetRMSNorm
+
+    from torchtitan_models.models.qwen3_5.model import build_model_config
+    from torchtitan_models.models.qwen3_5.model.attention import NkiOffsetRMSNorm, RowQwen35Attention
+
+    base = build_model_config("debugmodel_moe", seq_len=64, image_size=64)
+    cfg = build_model_config("debugmodel_moe", seq_len=64, image_size=64, attn_fused=True)
+    full = [i for i, layer in enumerate(cfg.layers) if isinstance(layer.attention, RowQwen35Attention.Config)]
+    assert full and all(type(cfg.layers[i].attention_norm) is NkiOffsetRMSNorm.Config for i in full)
+    assert all(type(layer.attention_norm) is OffsetRMSNorm.Config for i, layer in enumerate(cfg.layers) if i not in full)
+    with torch.device("meta"):
+        assert list(base.build().state_dict()) == list(cfg.build().state_dict())

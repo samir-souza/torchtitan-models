@@ -51,7 +51,7 @@ Notes:
 
 One trn2.48xlarge (64 NeuronCores), sequences of 4096 tokens, 1024 sequences (4.2M tokens) per optimizer step,
 4 sequences per core per micro-step, bf16 weights / gradients / Adam state, full activation recompute, random
-weights, synthetic tokens and balanced expert routing: **37.8 s per step, 111k tokens/s, 19.9 % MFU** (model
+weights, synthetic tokens and balanced expert routing: **34.3 s per step, 122k tokens/s, 21.9 % MFU** (model
 FLOPs against 16 x 667 TFLOPS dense BF16). It comes from NKI kernels for the Gated DeltaNet layers (fused
 prologue, chunked recurrence forward and backward) and the MoE token dispatch, split compilation of the GDN
 layers, and the memory work that fits 4 sequences per core. Settings and the full optimization log:
